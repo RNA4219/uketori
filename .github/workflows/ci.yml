@@ -26,10 +26,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Go 1.26
+      - name: Set up Go from go.mod
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version-file: 'go.mod'
           cache: false
 
       - name: Verify zero external Go dependencies
@@ -50,5 +50,7 @@ jobs:
       - name: Build CLI and run deterministic benchmark suite
         shell: bash
         run: |
-          go build ./cmd/uketori
-          ./uketori bench
+          ext=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
+          go build -o "uketori${ext}" ./cmd/uketori
+          "./uketori${ext}" bench
