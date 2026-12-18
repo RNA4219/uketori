@@ -1,0 +1,18 @@
+# Compiled binaries and build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+/uketori
+/dist/
+/bin/
+
+# Test binaries and coverage outputs
+*.test
+*.out
+coverage.*
+
+# Local sidecar / scratch files
+*.tsuzuri
+.DS_Store
+Thumbs.db
