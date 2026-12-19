@@ -143,13 +143,13 @@ type SlotResolution struct {
 
 // Snapshot is an immutable bi-temporal query answer resolved at a concrete (ValidAt, KnownSeq).
 type Snapshot struct {
-	ValidAt       int64               `json:"valid_at"`
-	KnownSeq      uint64              `json:"known_seq"`
-	CurrentLogSeq uint64              `json:"current_log_seq"`
-	Scopes        []string            `json:"scopes"`
-	ScopeEpochs   map[string]uint64   `json:"scope_epochs"`
-	Slots         []SlotResolution    `json:"slots"`
-	byKey         map[SlotKey]int     `json:"-"`
+	ValidAt       int64             `json:"valid_at"`
+	KnownSeq      uint64            `json:"known_seq"`
+	CurrentLogSeq uint64            `json:"current_log_seq"`
+	Scopes        []string          `json:"scopes"`
+	ScopeEpochs   map[string]uint64 `json:"scope_epochs"`
+	Slots         []SlotResolution  `json:"slots"`
+	byKey         map[SlotKey]int   `json:"-"`
 }
 
 // Get looks up a single resolved or conflicting slot in O(1).
@@ -425,12 +425,42 @@ func (l *Log) Verify() error {
 	return l.wal.verifyAll()
 }
 
+// PurgedFact describes a durably committed legal redaction tombstone in the WAL.
+type PurgedFact struct {
+	Scope  string `json:"scope"`
+	FactID string `json:"fact_id"`
+	Seq    uint64 `json:"seq"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // IsFactPurged reports whether (scope, factID) has been legally purged/redacted.
 func (l *Log) IsFactPurged(scope, factID string) bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	_, ok := l.purgedFacts[scopedFactKey{Scope: scope, FactID: factID}]
 	return ok
+}
+
+// AllPurgedFacts returns a deterministically ordered snapshot of all committed legal redaction tombstones.
+func (l *Log) AllPurgedFacts() []PurgedFact {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]PurgedFact, 0, len(l.purgedFacts))
+	for k, rec := range l.purgedFacts {
+		out = append(out, PurgedFact{
+			Scope:  k.Scope,
+			FactID: k.FactID,
+			Seq:    rec.Seq,
+			Reason: rec.Reason,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Scope != out[j].Scope {
+			return out[i].Scope < out[j].Scope
+		}
+		return out[i].FactID < out[j].FactID
+	})
+	return out
 }
 
 // AllCommittedRevisions returns a snapshot slice of all committed fact revisions in commit order.
@@ -608,36 +638,36 @@ func (l *Log) Ingest(req IngestRequest) (CommitResult, error) {
 		sort.Strings(deps)
 
 		rev := &FactRevision{
-			Seq:                 nextSeq,
-			RecordIndex:         i,
-			FactID:              ev.FactID,
-			Op:                  ev.Op,
-			Entity:              ev.Entity,
-			Attribute:           ev.Attribute,
-			Value:               ev.Value,
-			CanonicalDecimal:    ev.CanonicalDecimal,
-			Unit:                ev.Unit,
-			Polarity:            ev.Polarity,
-			Exception:           ev.Exception,
-			ProvenanceURI:       ev.ProvenanceURI,
-			ProvenanceRev:       ev.ProvenanceRev,
-			ByteSpan:            ev.ByteSpan,
-			RawSource:           ev.RawSource,
-			Source:              ev.Source,
-			AuthorityPriority:   ev.AuthorityPriority,
-			Scope:               ev.Scope,
+			Seq:                      nextSeq,
+			RecordIndex:              i,
+			FactID:                   ev.FactID,
+			Op:                       ev.Op,
+			Entity:                   ev.Entity,
+			Attribute:                ev.Attribute,
+			Value:                    ev.Value,
+			CanonicalDecimal:         ev.CanonicalDecimal,
+			Unit:                     ev.Unit,
+			Polarity:                 ev.Polarity,
+			Exception:                ev.Exception,
+			ProvenanceURI:            ev.ProvenanceURI,
+			ProvenanceRev:            ev.ProvenanceRev,
+			ByteSpan:                 ev.ByteSpan,
+			RawSource:                ev.RawSource,
+			Source:                   ev.Source,
+			AuthorityPriority:        ev.AuthorityPriority,
+			Scope:                    ev.Scope,
 			PermissionEpoch:          ev.PermissionEpoch,
 			DependsOnRevs:            deps,
 			MandatoryExceptionOfFact: ev.MandatoryExceptionOfFact,
 			ScopedSummaryApproved:    ev.ScopedSummaryApproved,
 			ValidFrom:                ev.ValidFrom,
-			ValidTo:             ev.ValidTo,
-			ObservedAt:          ev.ObservedAt,
-			PublishedAt:         ev.PublishedAt,
-			PreviousSlotRev:     prevRev,
-			RawDigest:           rawDigest,
-			CanonicalFactDigest: canonicalDigest,
-			ScopedBundleDigest:  bundleDigest,
+			ValidTo:                  ev.ValidTo,
+			ObservedAt:               ev.ObservedAt,
+			PublishedAt:              ev.PublishedAt,
+			PreviousSlotRev:          prevRev,
+			RawDigest:                rawDigest,
+			CanonicalFactDigest:      canonicalDigest,
+			ScopedBundleDigest:       bundleDigest,
 		}
 		workingLatest[slot] = bundleDigest
 		walRecords = append(walRecords, walRecordPayload{

@@ -39,6 +39,8 @@ var (
 	ErrCorruptReceiptJournal = errors.New("receipt: corrupt receipt journal (fail-closed)")
 	// ErrReadOnlyStore indicates a write transition was attempted on a read-only receipt store.
 	ErrReadOnlyStore = errors.New("receipt: store opened in read-only mode")
+	// ErrStoreOutOfSync indicates receipts.jsonl is behind or inconsistent with authoritative factlog WAL state.
+	ErrStoreOutOfSync = errors.New("receipt: receipt journal out of sync with authoritative factlog (run reconcile)")
 )
 
 // State enumerates the Two-Phase Delivery receipt states.
@@ -1024,9 +1026,12 @@ func (s *Store) RevokeScopeEpoch(scope string, newEpoch uint64) (int, error) {
 	if s.readOnly {
 		return 0, ErrReadOnlyStore
 	}
-	cur := s.effectiveScopeEpochLocked(scope)
-	if newEpoch <= cur {
-		newEpoch = cur + 1
+	if scope == "" {
+		return 0, errors.New("receipt: scope is required for epoch revocation")
+	}
+	persistedCur := s.scopeEpochLocked(scope)
+	if newEpoch <= persistedCur {
+		newEpoch = s.effectiveScopeEpochLocked(scope) + 1
 	}
 	if err := s.persistEntryLocked(journalEntry{
 		Kind:  "scope_epoch",
@@ -1133,4 +1138,318 @@ func cloneReceipt(r *DeliveryReceipt) *DeliveryReceipt {
 		cp.AdmittedFacts = []AdmittedFact{}
 	}
 	return &cp
+}
+
+// ReconcileReport summarizes cross-store consistency verification or repair between factlog WAL and receipts.jsonl.
+type ReconcileReport struct {
+	WalSeq                    uint64   `json:"wal_seq"`
+	SyncedScopeEpochs         int      `json:"synced_scope_epochs"`
+	SyncedPurgedFacts         int      `json:"synced_purged_facts"`
+	InvalidatedEpochReceipts  int      `json:"invalidated_epoch_receipts"`
+	InvalidatedPurgedReceipts int      `json:"invalidated_purged_receipts"`
+	InvalidatedOrphanReceipts int      `json:"invalidated_orphan_receipts"`
+	TotalInvalidatedReceipts  int      `json:"total_invalidated_receipts"`
+	Clean                     bool     `json:"clean"`
+	DriftReasons              []string `json:"drift_reasons,omitempty"`
+}
+
+// CheckConsistencyWithFactLog inspects cross-store invariants between s and lg without mutating disk or memory state.
+// If any unreconciled epoch rotation, unreconciled legal purge, or orphan/future-sequence receipt exists,
+// it returns a populated ReconcileReport and a non-nil error wrapping ErrStoreOutOfSync (plus ErrEpochMismatch or ErrPurgedFact when applicable).
+func (s *Store) CheckConsistencyWithFactLog(lg *factlog.Log) (ReconcileReport, error) {
+	if lg == nil {
+		return ReconcileReport{}, errors.New("receipt: nil factlog for consistency check")
+	}
+	walSeq := lg.CurrentSeq()
+	walEpochs := lg.AllScopeEpochs()
+	walPurges := lg.AllPurgedFacts()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rep := ReconcileReport{
+		WalSeq: walSeq,
+		Clean:  true,
+	}
+	var causes []error
+
+	scopes := make([]string, 0, len(walEpochs))
+	for sc := range walEpochs {
+		scopes = append(scopes, sc)
+	}
+	sort.Strings(scopes)
+	for _, sc := range scopes {
+		walEp := walEpochs[sc]
+		persistedEp := s.scopeEpochLocked(sc)
+		if walEp > persistedEp {
+			rep.Clean = false
+			rep.SyncedScopeEpochs++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("scope %q WAL epoch %d > receipt journal epoch %d", sc, walEp, persistedEp))
+			causes = append(causes, ErrEpochMismatch)
+		}
+	}
+
+	for _, pf := range walPurges {
+		if _, ok := s.purgedFacts[purgedFactRef{Scope: pf.Scope, FactID: pf.FactID}]; !ok {
+			rep.Clean = false
+			rep.SyncedPurgedFacts++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("purged fact (%s, %s) at WAL seq %d missing from receipt journal", pf.Scope, pf.FactID, pf.Seq))
+			causes = append(causes, ErrPurgedFact)
+		}
+	}
+
+	keys := s.sortedKeysLocked()
+	for _, rk := range keys {
+		rec := s.receipts[rk]
+		if rec == nil || rec.State == StateInvalidated {
+			continue
+		}
+		walEp := lg.ScopeEpoch(rec.Manifest.Scope)
+		if rec.Manifest.PermissionEpoch < walEp {
+			rep.Clean = false
+			rep.InvalidatedEpochReceipts++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("receipt %s#%d remains %s under revoked epoch %d < %d",
+					rec.Manifest.RequestID, rec.Manifest.Attempt, rec.State, rec.Manifest.PermissionEpoch, walEp))
+			causes = append(causes, ErrEpochMismatch)
+			continue
+		}
+		if purgedID, ok := receiptReferencesPurgedFact(rec, lg); ok {
+			rep.Clean = false
+			rep.InvalidatedPurgedReceipts++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("receipt %s#%d remains %s for purged fact %s",
+					rec.Manifest.RequestID, rec.Manifest.Attempt, rec.State, purgedID))
+			causes = append(causes, ErrPurgedFact)
+			continue
+		}
+		if orphanWhy, isOrphan := checkOrphanAgainstFactLog(rec, lg, walSeq); isOrphan {
+			rep.Clean = false
+			rep.InvalidatedOrphanReceipts++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("receipt %s#%d remains %s with %s",
+					rec.Manifest.RequestID, rec.Manifest.Attempt, rec.State, orphanWhy))
+		}
+	}
+	rep.TotalInvalidatedReceipts = rep.InvalidatedEpochReceipts + rep.InvalidatedPurgedReceipts + rep.InvalidatedOrphanReceipts
+	if !rep.Clean {
+		joined := []error{ErrStoreOutOfSync}
+		joined = append(joined, deduplicateErrors(causes)...)
+		return rep, fmt.Errorf("%w: %s", errors.Join(joined...), rep.DriftReasons[0])
+	}
+	return rep, nil
+}
+
+// ReconcileWithFactLog durably synchronizes receipts.jsonl with authoritative factlog WAL state,
+// healing any crash gap where a process terminated after committing RotateScopeEpoch or PurgeFact
+// to wal.log (or after WAL tail truncation) before updating receipts.jsonl.
+//
+// Callers taking locks on both stores MUST open writable factlog.Log (wal.write.lock) BEFORE
+// receipt.OpenStore (receipts.write.lock) to preserve global deadlock-free lock ordering.
+func (s *Store) ReconcileWithFactLog(lg *factlog.Log) (ReconcileReport, error) {
+	if lg == nil {
+		return ReconcileReport{}, errors.New("receipt: nil factlog for reconciliation")
+	}
+	walSeq := lg.CurrentSeq()
+	walEpochs := lg.AllScopeEpochs()
+	walPurges := lg.AllPurgedFacts()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.readOnly {
+		return ReconcileReport{}, ErrReadOnlyStore
+	}
+
+	rep := ReconcileReport{
+		WalSeq: walSeq,
+		Clean:  true,
+	}
+
+	// 1. Synchronize all WAL scope epochs missing from receipts.jsonl.
+	scopes := make([]string, 0, len(walEpochs))
+	for sc := range walEpochs {
+		scopes = append(scopes, sc)
+	}
+	sort.Strings(scopes)
+	for _, sc := range scopes {
+		walEp := walEpochs[sc]
+		persistedEp := s.scopeEpochLocked(sc)
+		if walEp > persistedEp {
+			rep.Clean = false
+			rep.SyncedScopeEpochs++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("synced scope %q epoch %d -> %d", sc, persistedEp, walEp))
+			if err := s.persistEntryLocked(journalEntry{
+				Kind:  "scope_epoch",
+				Scope: sc,
+				Epoch: walEp,
+			}); err != nil {
+				return rep, err
+			}
+			rep.InvalidatedEpochReceipts += s.revokeScopeEpochLocked(sc, walEp)
+		}
+	}
+
+	// 2. Synchronize all WAL legal fact purges missing from receipts.jsonl.
+	for _, pf := range walPurges {
+		ref := purgedFactRef{Scope: pf.Scope, FactID: pf.FactID}
+		_, alreadyPersisted := s.purgedFacts[ref]
+		hasActiveRef := s.hasActiveReceiptReferencingFactLocked(pf.Scope, pf.FactID)
+		if !alreadyPersisted || hasActiveRef {
+			rep.Clean = false
+			rep.SyncedPurgedFacts++
+			rep.DriftReasons = append(rep.DriftReasons,
+				fmt.Sprintf("synced purged fact (%s, %s) from WAL seq %d", pf.Scope, pf.FactID, pf.Seq))
+			if err := s.persistEntryLocked(journalEntry{
+				Kind:   "fact_purge",
+				Scope:  pf.Scope,
+				FactID: pf.FactID,
+			}); err != nil {
+				return rep, err
+			}
+			rep.InvalidatedPurgedReceipts += s.invalidatePurgedFactLocked(pf.Scope, pf.FactID)
+		}
+	}
+
+	// 3. Sweep remaining non-invalidated receipts for stale epochs, purged facts, future SnapshotSeq, or orphan revisions.
+	keys := s.sortedKeysLocked()
+	for _, rk := range keys {
+		rec := s.receipts[rk]
+		if rec == nil || rec.State == StateInvalidated {
+			continue
+		}
+		walEp := lg.ScopeEpoch(rec.Manifest.Scope)
+		if rec.Manifest.PermissionEpoch < walEp {
+			rep.Clean = false
+			rep.InvalidatedEpochReceipts++
+			reason := fmt.Sprintf("reconcile: manifest permission_epoch %d < WAL scope epoch %d", rec.Manifest.PermissionEpoch, walEp)
+			rep.DriftReasons = append(rep.DriftReasons, fmt.Sprintf("%s#%d: %s", rec.Manifest.RequestID, rec.Manifest.Attempt, reason))
+			rec.State = StateInvalidated
+			rec.AdmittedFacts = nil
+			rec.InvalidationReason = reason
+			if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
+				return rep, err
+			}
+			continue
+		}
+		if purgedID, ok := receiptReferencesPurgedFact(rec, lg); ok {
+			rep.Clean = false
+			rep.InvalidatedPurgedReceipts++
+			reason := fmt.Sprintf("reconcile: fact %s legally purged in WAL", purgedID)
+			rep.DriftReasons = append(rep.DriftReasons, fmt.Sprintf("%s#%d: %s", rec.Manifest.RequestID, rec.Manifest.Attempt, reason))
+			rec.State = StateInvalidated
+			rec.AdmittedFacts = nil
+			rec.InvalidationReason = reason
+			if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
+				return rep, err
+			}
+			continue
+		}
+		if orphanWhy, isOrphan := checkOrphanAgainstFactLog(rec, lg, walSeq); isOrphan {
+			rep.Clean = false
+			rep.InvalidatedOrphanReceipts++
+			reason := "reconcile: " + orphanWhy
+			rep.DriftReasons = append(rep.DriftReasons, fmt.Sprintf("%s#%d: %s", rec.Manifest.RequestID, rec.Manifest.Attempt, reason))
+			rec.State = StateInvalidated
+			rec.AdmittedFacts = nil
+			rec.InvalidationReason = reason
+			if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
+				return rep, err
+			}
+		}
+	}
+
+	rep.TotalInvalidatedReceipts = rep.InvalidatedEpochReceipts + rep.InvalidatedPurgedReceipts + rep.InvalidatedOrphanReceipts
+	return rep, nil
+}
+
+func (s *Store) sortedKeysLocked() []receiptKey {
+	keys := make([]receiptKey, 0, len(s.receipts))
+	for k := range s.receipts {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].RequestID != keys[j].RequestID {
+			return keys[i].RequestID < keys[j].RequestID
+		}
+		return keys[i].Attempt < keys[j].Attempt
+	})
+	return keys
+}
+
+func (s *Store) hasActiveReceiptReferencingFactLocked(scope, factID string) bool {
+	for _, rec := range s.receipts {
+		if rec == nil || rec.State == StateInvalidated || rec.Manifest.Scope != scope {
+			continue
+		}
+		for _, sp := range rec.Manifest.GroupSpans {
+			if sp.FactID == factID {
+				return true
+			}
+		}
+		for _, af := range rec.AdmittedFacts {
+			if af.FactID == factID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func receiptReferencesPurgedFact(rec *DeliveryReceipt, lg *factlog.Log) (string, bool) {
+	for _, sp := range rec.Manifest.GroupSpans {
+		if lg.IsFactPurged(rec.Manifest.Scope, sp.FactID) {
+			return sp.FactID, true
+		}
+	}
+	for _, af := range rec.AdmittedFacts {
+		if lg.IsFactPurged(rec.Manifest.Scope, af.FactID) {
+			return af.FactID, true
+		}
+	}
+	return "", false
+}
+
+func checkOrphanAgainstFactLog(rec *DeliveryReceipt, lg *factlog.Log, walSeq uint64) (string, bool) {
+	if rec.Manifest.SnapshotSeq > walSeq {
+		return fmt.Sprintf("manifest snapshot_seq %d exceeds WAL current_seq %d", rec.Manifest.SnapshotSeq, walSeq), true
+	}
+	if rec.Manifest.SnapshotSeq > 0 {
+		for _, sp := range rec.Manifest.GroupSpans {
+			if sp.RevDigest == "" {
+				continue
+			}
+			rev, ok := lg.LookupRevision(sp.RevDigest)
+			if !ok {
+				return fmt.Sprintf("missing WAL revision %s for fact %s", sp.RevDigest, sp.FactID), true
+			}
+			if rev.FactID != sp.FactID || rev.Scope != rec.Manifest.Scope || rev.Seq > rec.Manifest.SnapshotSeq {
+				return fmt.Sprintf("WAL revision %s metadata mismatch for fact %s", sp.RevDigest, sp.FactID), true
+			}
+		}
+	}
+	return "", false
+}
+
+func deduplicateErrors(errs []error) []error {
+	var out []error
+	for _, e := range errs {
+		if e == nil {
+			continue
+		}
+		seen := false
+		for _, ex := range out {
+			if ex == e {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			out = append(out, e)
+		}
+	}
+	return out
 }

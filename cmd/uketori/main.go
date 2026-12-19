@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -43,6 +44,17 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if args[0] == "-v" || args[0] == "--version" {
+		if err := cmdVersion(args[1:], stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "uketori version error: %v\n", err)
+			var uErr flagUsageError
+			if errors.As(err, &uErr) {
+				return 2
+			}
+			return 1
+		}
+		return 0
+	}
 
 	sub := args[0]
 	subArgs := args[1:]
@@ -61,12 +73,16 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdPrepare(subArgs, stdout, stderr)
 	case "admit", "record-admission":
 		err = cmdAdmit(subArgs, stdout, stderr)
+	case "reconcile":
+		err = cmdReconcile(subArgs, stdout, stderr)
 	case "inspect":
 		err = cmdInspect(subArgs, stdout, stderr)
 	case "verify":
 		err = cmdVerify(subArgs, stdout, stderr)
 	case "bench":
 		err = cmdBench(subArgs, stdout, stderr)
+	case "version":
+		err = cmdVersion(subArgs, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "uketori: unknown subcommand %q\n", sub)
 		printUsage(stderr)
@@ -97,9 +113,11 @@ Subcommands:
   render     Select dependency-closed atomic fact groups and render under adaptive format & budget
   prepare    Plan, render, and persist a Two-Phase Delivery FinalManifest (state=PREPARED)
   admit      Verify consumer attestation or delivery receipt against live epochs and digests
+  reconcile  Repair cross-store drift between authoritative WAL and receipts.jsonl after an interrupted write
   inspect    Inspect WAL state, active scope epochs, revisions, and delivery receipts
   verify     Cryptographically verify WAL hash chain, frame CRCs, and receipt journal (read-only)
-  bench      Run the deterministic 8-part falsification benchmark suite`)
+  bench      Run the deterministic 8-part falsification benchmark suite
+  version    Print build version, VCS revision, Go toolchain, and target platform`)
 }
 
 func parseFlagsStrict(fs *flag.FlagSet, args []string, jsonFlag *bool, stderr io.Writer) (bool, error) {
@@ -238,24 +256,16 @@ func cmdIngest(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		rs, rErr := receipt.OpenStore(*storeDir)
-		if rErr != nil {
-			return rErr
-		}
-		invCount, revErr := rs.RevokeScopeEpoch(*rotateScope, newEp)
-		closeErr := rs.Close()
-		if revErr != nil {
-			return revErr
-		}
-		if closeErr != nil {
-			return closeErr
+		rep, err := reconcileReceiptStoreUnderWALLock(*storeDir, lg)
+		if err != nil {
+			return err
 		}
 		return writeJSON(stdout, map[string]any{
 			"action":               "rotate_epoch",
 			"scope":                *rotateScope,
 			"new_epoch":            newEp,
 			"seq":                  seq,
-			"invalidated_receipts": invCount,
+			"invalidated_receipts": rep.TotalInvalidatedReceipts,
 		})
 	}
 
@@ -267,24 +277,16 @@ func cmdIngest(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		rs, rErr := receipt.OpenStore(*storeDir)
-		if rErr != nil {
-			return rErr
-		}
-		invCount, pErr := rs.InvalidatePurgedFact(*scope, *purgeFactID)
-		closeErr := rs.Close()
-		if pErr != nil {
-			return pErr
-		}
-		if closeErr != nil {
-			return closeErr
+		rep, err := reconcileReceiptStoreUnderWALLock(*storeDir, lg)
+		if err != nil {
+			return err
 		}
 		return writeJSON(stdout, map[string]any{
 			"action":               "purge_fact",
 			"fact_id":              *purgeFactID,
 			"scope":                *scope,
 			"seq":                  seq,
-			"invalidated_receipts": invCount,
+			"invalidated_receipts": rep.TotalInvalidatedReceipts,
 		})
 	}
 
@@ -337,7 +339,43 @@ func cmdIngest(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if needsReceiptStoreSync(*storeDir, lg) {
+		if _, err := reconcileReceiptStoreUnderWALLock(*storeDir, lg); err != nil {
+			return err
+		}
+	}
 	return writeJSON(stdout, res)
+}
+
+func needsReceiptStoreSync(storeDir string, lg *factlog.Log) bool {
+	if _, err := os.Stat(filepath.Join(storeDir, "receipts.jsonl")); err == nil {
+		return true
+	}
+	if len(lg.AllPurgedFacts()) > 0 {
+		return true
+	}
+	for _, ep := range lg.AllScopeEpochs() {
+		if ep > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func reconcileReceiptStoreUnderWALLock(storeDir string, lg *factlog.Log) (receipt.ReconcileReport, error) {
+	rs, err := receipt.OpenStore(storeDir)
+	if err != nil {
+		return receipt.ReconcileReport{}, err
+	}
+	rep, recErr := rs.ReconcileWithFactLog(lg)
+	closeErr := rs.Close()
+	if recErr != nil {
+		return rep, recErr
+	}
+	if closeErr != nil {
+		return rep, closeErr
+	}
+	return rep, nil
 }
 
 func parseIngestPayload(raw []byte, defaultClientEventID string) (factlog.IngestRequest, error) {
@@ -696,11 +734,26 @@ func cmdPrepare(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	lg, err := factlog.Open(*storeDir, factlog.Config{ReadOnly: true})
+	// Acquire locks in strict global order (1: factlog wal.write.lock -> 2: receipt receipts.write.lock)
+	// BEFORE reading candidates so no concurrent epoch rotation or legal purge can commit in a TOCTOU window
+	// between AsOf snapshot selection and FinalManifest Prepare persistence.
+	lg, err := factlog.Open(*storeDir)
 	if err != nil {
 		return err
 	}
 	defer lg.Close()
+
+	recStore, err := receipt.OpenStore(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer recStore.Close()
+
+	if _, err := recStore.ReconcileWithFactLog(lg); err != nil {
+		return err
+	}
+	recStore.BindPermissionEpochSource(lg.ScopeEpoch)
+	recStore.BindFactPurgeChecker(lg.IsFactPurged)
 
 	evCands, snap, conflictCount, err := selectCandidatesFromStore(
 		lg, *query, *validAt, *knownSeq, []string{targetScope}, *topK, topKExplicit, *mandatoryAll, *reqEpoch, stderr,
@@ -784,20 +837,6 @@ func cmdPrepare(args []string, stdout, stderr io.Writer) error {
 	}
 	rendered.ConflictingSlots = conflictCount
 
-	recStore, err := receipt.OpenStore(*storeDir)
-	if err != nil {
-		return err
-	}
-	defer recStore.Close()
-	recStore.BindPermissionEpochSource(lg.ScopeEpoch)
-	recStore.BindFactPurgeChecker(lg.IsFactPurged)
-
-	if permEpoch > recStore.ScopePermissionEpoch(targetScope) {
-		if _, err := recStore.RevokeScopeEpoch(targetScope, permEpoch); err != nil {
-			return err
-		}
-	}
-
 	rec, err := recStore.Prepare(receipt.PrepareRequest{
 		RequestID:       *requestID,
 		Attempt:         *attempt,
@@ -856,7 +895,9 @@ func cmdAdmit(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--attestation-file and --unverified are mutually exclusive")
 	}
 
-	lg, err := factlog.Open(*storeDir, factlog.Config{ReadOnly: true})
+	// Acquire locks in canonical global order (1: factlog wal.write.lock -> 2: receipt receipts.write.lock)
+	// and reconcile any prior interrupted WAL/receipt transition before evaluating admission.
+	lg, err := factlog.Open(*storeDir)
 	if err != nil {
 		return err
 	}
@@ -867,17 +908,12 @@ func cmdAdmit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer recStore.Close()
+
+	if _, err := recStore.ReconcileWithFactLog(lg); err != nil {
+		return err
+	}
 	recStore.BindPermissionEpochSource(lg.ScopeEpoch)
 	recStore.BindFactPurgeChecker(lg.IsFactPurged)
-
-	if existing, ok := recStore.Get(*requestID, *attempt); ok {
-		walEp := lg.ScopeEpoch(existing.Manifest.Scope)
-		if walEp > recStore.ScopePermissionEpoch(existing.Manifest.Scope) {
-			if _, err := recStore.RevokeScopeEpoch(existing.Manifest.Scope, walEp); err != nil {
-				return err
-			}
-		}
-	}
 
 	if *attestationFile != "" {
 		rawAtt, err := os.ReadFile(*attestationFile)
@@ -923,6 +959,63 @@ func cmdAdmit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	return writeJSON(stdout, rec)
+}
+
+func cmdReconcile(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	storeDir := fs.String("store", "", "path to store directory")
+	jsonFlag := fs.Bool("json", true, "emit JSON output")
+
+	if help, err := parseFlagsStrict(fs, args, jsonFlag, stderr); err != nil || help {
+		return err
+	}
+	if *storeDir == "" {
+		return errors.New("--store is required")
+	}
+	if err := requireExistingStoreDir(*storeDir); err != nil {
+		return err
+	}
+
+	// Canonical lock order: factlog writer lock -> receipt writer lock.
+	lg, err := factlog.Open(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer lg.Close()
+	if err := lg.Verify(); err != nil {
+		return err
+	}
+
+	recStore, err := receipt.OpenStore(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer recStore.Close()
+
+	rep, err := recStore.ReconcileWithFactLog(lg)
+	if err != nil {
+		return err
+	}
+	if err := recStore.Verify(); err != nil {
+		return err
+	}
+
+	return writeJSON(stdout, map[string]any{
+		"store":                       *storeDir,
+		"reconciled":                  true,
+		"was_already_clean":           rep.Clean,
+		"did_truncate_wal_tail":       lg.DidTruncateIncompleteTail(),
+		"did_truncate_receipt_tail":   recStore.DidTruncateIncompleteTail(),
+		"wal_seq":                     rep.WalSeq,
+		"synced_scope_epochs":         rep.SyncedScopeEpochs,
+		"synced_purged_facts":         rep.SyncedPurgedFacts,
+		"invalidated_epoch_receipts":  rep.InvalidatedEpochReceipts,
+		"invalidated_purged_receipts": rep.InvalidatedPurgedReceipts,
+		"invalidated_orphan_receipts": rep.InvalidatedOrphanReceipts,
+		"total_invalidated_receipts":  rep.TotalInvalidatedReceipts,
+		"drift_reasons":               rep.DriftReasons,
+	})
 }
 
 func cmdInspect(args []string, stdout, stderr io.Writer) error {
@@ -1015,22 +1108,11 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	if err := recStore.Verify(); err != nil {
 		return err
 	}
+	if _, err := recStore.CheckConsistencyWithFactLog(lg); err != nil {
+		return err
+	}
 
 	allReceipts := recStore.List()
-	for _, r := range allReceipts {
-		if r.State == receipt.StateAdmitted {
-			if r.Manifest.PermissionEpoch < lg.ScopeEpoch(r.Manifest.Scope) {
-				return fmt.Errorf("%w: receipt %s#%d remains ADMITTED under revoked epoch %d < %d",
-					receipt.ErrEpochMismatch, r.Manifest.RequestID, r.Manifest.Attempt, r.Manifest.PermissionEpoch, lg.ScopeEpoch(r.Manifest.Scope))
-			}
-			for _, sp := range r.Manifest.GroupSpans {
-				if lg.IsFactPurged(r.Manifest.Scope, sp.FactID) {
-					return fmt.Errorf("%w: receipt %s#%d remains ADMITTED for purged fact %s",
-						receipt.ErrPurgedFact, r.Manifest.RequestID, r.Manifest.Attempt, sp.FactID)
-				}
-			}
-		}
-	}
 
 	return writeJSON(stdout, map[string]any{
 		"valid":               true,

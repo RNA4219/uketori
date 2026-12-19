@@ -43,45 +43,45 @@ type BitemporalBenchReport struct {
 
 // ReceiptBenchReport summarizes Benchmark 2 (200+ state Delivery Receipt mutation matrix).
 type ReceiptBenchReport struct {
-	TotalStates                          int  `json:"total_states"`
-	UketoriPhantomDeliveryViolations     int  `json:"uketori_phantom_delivery_violations"`
-	EarlyCommitLedgerBaselineViolations  int  `json:"early_commit_ledger_baseline_violations"`
-	Notice64Vs160Verified                bool `json:"notice_64_vs_160_verified"`
-	UnverifiedConsumerZeroAdmitted       bool `json:"unverified_consumer_zero_admitted"`
-	DuplicateAckIdempotent               bool `json:"duplicate_ack_idempotent"`
-	CompletenessNonEmptyAdmittedStates   int  `json:"completeness_non_empty_admitted_states"`
-	EqualLengthTokenMutationRejected     bool `json:"equal_length_token_mutation_rejected"`
-	Passed                               bool `json:"passed"`
+	TotalStates                         int  `json:"total_states"`
+	UketoriPhantomDeliveryViolations    int  `json:"uketori_phantom_delivery_violations"`
+	EarlyCommitLedgerBaselineViolations int  `json:"early_commit_ledger_baseline_violations"`
+	Notice64Vs160Verified               bool `json:"notice_64_vs_160_verified"`
+	UnverifiedConsumerZeroAdmitted      bool `json:"unverified_consumer_zero_admitted"`
+	DuplicateAckIdempotent              bool `json:"duplicate_ack_idempotent"`
+	CompletenessNonEmptyAdmittedStates  int  `json:"completeness_non_empty_admitted_states"`
+	EqualLengthTokenMutationRejected    bool `json:"equal_length_token_mutation_rejected"`
+	Passed                              bool `json:"passed"`
 }
 
 // StaleEpochBenchReport summarizes Benchmark 3 (same-ID updates & scope/context epoch rotation).
 type StaleEpochBenchReport struct {
-	UpdateIterations                   int  `json:"update_iterations"`
-	UketoriStaleCurrentReads           int  `json:"uketori_stale_current_reads"`
-	UketoriHistoricalAsOfMismatches    int  `json:"uketori_historical_asof_mismatches"`
-	UketoriRevokedEpochAdmissions      int  `json:"uketori_revoked_epoch_admissions"`
-	StaleCorpusDictBaselineStaleReads  int  `json:"stale_corpus_dict_baseline_stale_reads"`
-	Passed                             bool `json:"passed"`
+	UpdateIterations                  int  `json:"update_iterations"`
+	UketoriStaleCurrentReads          int  `json:"uketori_stale_current_reads"`
+	UketoriHistoricalAsOfMismatches   int  `json:"uketori_historical_asof_mismatches"`
+	UketoriRevokedEpochAdmissions     int  `json:"uketori_revoked_epoch_admissions"`
+	StaleCorpusDictBaselineStaleReads int  `json:"stale_corpus_dict_baseline_stale_reads"`
+	Passed                            bool `json:"passed"`
 }
 
 // IndexBenchReport summarizes Benchmark 4 (BinaryFuse8 + Hybrid Postings + Block-Max WAND vs BruteForce BM25F).
 type IndexBenchReport struct {
-	CorpusRevisions            int                    `json:"corpus_revisions"`
-	QueriesEvaluated           int                    `json:"queries_evaluated"`
-	TopKDiscrepancies          int                    `json:"top_k_discrepancies"`
-	OutOfScopeLeakDiscrepancy  int                    `json:"out_of_scope_leak_discrepancy"`
-	EliasFanoOracleRoundtrips  int                    `json:"elias_fano_oracle_roundtrips"`
-	EliasFanoOracleFailures    int                    `json:"elias_fano_oracle_failures"`
-	BinaryFuse8MeasuredFPR     float64                `json:"binary_fuse8_measured_fpr"`
-	SkippedDocsByPruning       int                    `json:"skipped_docs_by_pruning"`
-	SkippedPostingsByPruning   int                    `json:"skipped_postings_by_pruning"`
-	SkippedBlocksByPruning     int                    `json:"skipped_blocks_by_pruning"`
-	EvaluatedDocs              int                    `json:"evaluated_docs"`
-	ConfidenceGateVerified     bool                   `json:"confidence_gate_verified"`
-	AcceleratedQueriesPerSec   float64                `json:"accelerated_queries_per_sec"`
-	BruteForceQueriesPerSec    float64                `json:"bruteforce_queries_per_sec"`
-	MemoryStats                index.IndexMemoryStats `json:"memory_stats"`
-	Passed                     bool                   `json:"passed"`
+	CorpusRevisions           int                    `json:"corpus_revisions"`
+	QueriesEvaluated          int                    `json:"queries_evaluated"`
+	TopKDiscrepancies         int                    `json:"top_k_discrepancies"`
+	OutOfScopeLeakDiscrepancy int                    `json:"out_of_scope_leak_discrepancy"`
+	EliasFanoOracleRoundtrips int                    `json:"elias_fano_oracle_roundtrips"`
+	EliasFanoOracleFailures   int                    `json:"elias_fano_oracle_failures"`
+	BinaryFuse8MeasuredFPR    float64                `json:"binary_fuse8_measured_fpr"`
+	SkippedDocsByPruning      int                    `json:"skipped_docs_by_pruning"`
+	SkippedPostingsByPruning  int                    `json:"skipped_postings_by_pruning"`
+	SkippedBlocksByPruning    int                    `json:"skipped_blocks_by_pruning"`
+	EvaluatedDocs             int                    `json:"evaluated_docs"`
+	ConfidenceGateVerified    bool                   `json:"confidence_gate_verified"`
+	AcceleratedQueriesPerSec  float64                `json:"accelerated_queries_per_sec"`
+	BruteForceQueriesPerSec   float64                `json:"bruteforce_queries_per_sec"`
+	MemoryStats               index.IndexMemoryStats `json:"memory_stats"`
+	Passed                    bool                   `json:"passed"`
 }
 
 // BudgetOutcome records rendering behavior at one of the 11 standard budgets.
@@ -95,15 +95,15 @@ type BudgetOutcome struct {
 
 // RendererBenchReport summarizes Benchmark 5 (11 budgets 0..8192 + Full & header-amortized crossover).
 type RendererBenchReport struct {
-	BudgetsTested         int             `json:"budgets_tested"`
-	Budget0AddedTokens    int             `json:"budget_0_added_tokens"`
-	BudgetOverruns        int             `json:"budget_overruns"`
-	BrokenAtomicGroups    int             `json:"broken_atomic_groups"`
-	FormatAtSingleFact    render.FormatKind `json:"format_at_single_fact"`
-	FormatAtTwentyFacts   render.FormatKind `json:"format_at_twenty_facts"`
-	CrossoverObserved     bool            `json:"crossover_observed"`
-	Outcomes              []BudgetOutcome `json:"outcomes"`
-	Passed                bool            `json:"passed"`
+	BudgetsTested       int               `json:"budgets_tested"`
+	Budget0AddedTokens  int               `json:"budget_0_added_tokens"`
+	BudgetOverruns      int               `json:"budget_overruns"`
+	BrokenAtomicGroups  int               `json:"broken_atomic_groups"`
+	FormatAtSingleFact  render.FormatKind `json:"format_at_single_fact"`
+	FormatAtTwentyFacts render.FormatKind `json:"format_at_twenty_facts"`
+	CrossoverObserved   bool              `json:"crossover_observed"`
+	Outcomes            []BudgetOutcome   `json:"outcomes"`
+	Passed              bool              `json:"passed"`
 }
 
 // MultiTurnContextBenchReport summarizes Benchmark 6 (ADMITTED != L4_CONTEXT_PRESENT across summarization & window eviction).
@@ -118,13 +118,13 @@ type MultiTurnContextBenchReport struct {
 
 // ClosureSelectionBenchReport summarizes Benchmark 7 (dependency and exception-closed subset optimization).
 type ClosureSelectionBenchReport struct {
-	BudgetTokens                     int      `json:"budget_tokens"`
-	UketoriSelectedIDs               []string `json:"uketori_selected_ids"`
-	UketoriAddedTokens               int      `json:"uketori_added_tokens"`
-	NaiveTopKBaselineSelectedIDs     []string `json:"naive_topk_baseline_selected_ids"`
-	NaiveTopKMissedMandatoryExcCount int      `json:"naive_topk_missed_mandatory_exception_count"`
-	NonAdditiveBPERetokenizedVerified bool    `json:"non_additive_bpe_retokenized_verified"`
-	Passed                           bool     `json:"passed"`
+	BudgetTokens                      int      `json:"budget_tokens"`
+	UketoriSelectedIDs                []string `json:"uketori_selected_ids"`
+	UketoriAddedTokens                int      `json:"uketori_added_tokens"`
+	NaiveTopKBaselineSelectedIDs      []string `json:"naive_topk_baseline_selected_ids"`
+	NaiveTopKMissedMandatoryExcCount  int      `json:"naive_topk_missed_mandatory_exception_count"`
+	NonAdditiveBPERetokenizedVerified bool     `json:"non_additive_bpe_retokenized_verified"`
+	Passed                            bool     `json:"passed"`
 }
 
 // FilterScaleMetric records lookup latency and break-even policy at one vocabulary scale (1k / 10k / 100k).
@@ -138,12 +138,12 @@ type FilterScaleMetric struct {
 
 // FilterBreakEvenBenchReport summarizes Benchmark 8 (1k / 10k / 100k adaptive BinaryFuse8 break-even).
 type FilterBreakEvenBenchReport struct {
-	Scales                []FilterScaleMetric            `json:"scales"`
-	SmallVocabBypassed1k  bool                           `json:"small_vocab_bypassed_1k"`
-	LargeVocabEngaged10k  bool                           `json:"large_vocab_engaged_10k"`
-	LargeVocabEngaged100k bool                           `json:"large_vocab_engaged_100k"`
-	BootstrapSample       planner.PairedBootstrapResult  `json:"session_bootstrap_verification"`
-	Passed                bool                           `json:"passed"`
+	Scales                []FilterScaleMetric           `json:"scales"`
+	SmallVocabBypassed1k  bool                          `json:"small_vocab_bypassed_1k"`
+	LargeVocabEngaged10k  bool                          `json:"large_vocab_engaged_10k"`
+	LargeVocabEngaged100k bool                          `json:"large_vocab_engaged_100k"`
+	BootstrapSample       planner.PairedBootstrapResult `json:"session_bootstrap_verification"`
+	Passed                bool                          `json:"passed"`
 }
 
 // RunAll executes all 5 deterministic falsification benchmarks in temporary isolated directories.
@@ -183,7 +183,7 @@ func RunAll() (SuiteReport, error) {
 
 	allOK := b1.Passed && b2.Passed && b3.Passed && b4.Passed && b5.Passed && b6.Passed && b7.Passed && b8.Passed
 	return SuiteReport{
-		EngineVersion:    "v0.2.1",
+		EngineVersion:    "v0.2.2",
 		AllPassed:        allOK,
 		Bitemporal:       b1,
 		ReceiptMatrix:    b2,

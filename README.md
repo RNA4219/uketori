@@ -58,11 +58,11 @@ Context assembly pipelines for language models routinely conflate six independen
 
 #### What `uketori` Guarantees
 
-- Authoritative Single-Writer Log (`factlog`): All mutations are serialized through a cross-process exclusive store lockfile and a binary/JSONL-framed write-ahead log (`BEGIN(seq, prev_hash)` -> length-prefixed CRC32-checked records -> `END(seq, records_digest)`) flushed via `Sync()` before acknowledgment. Recovery truncates only an uncommitted trailing transaction after the final committed `END` record and fails closed (`ErrCorruptWAL`) on any mid-log checksum, sequence, hash-chain, or frame-length violation.
+- Authoritative Single-Writer Log (`factlog`): All mutations are serialized through an OS-kernel-managed cross-process exclusive lock (`flock` on Linux/macOS, `LockFileEx` on Windows; `CGO_ENABLED=0` with inode identity verification so abrupt `SIGKILL` crashes auto-release locks without stale-lockfile deadlocks) and a binary/JSONL-framed write-ahead log (`BEGIN(seq, prev_hash)` -> length-prefixed CRC32-checked records -> `END(seq, records_digest)`) flushed via `Sync()` before acknowledgment. Recovery truncates only an uncommitted trailing transaction after the final committed `END` record and fails closed (`ErrCorruptWAL`) on any mid-log checksum, sequence, hash-chain, or frame-length violation.
 - Bi-Temporal Reproducibility & Current ACL Enforcement: Every revision occupies half-open valid time `[v0, v1)` and system sequence `[s0, s1)`. Historical `AsOf` queries remain immutable across backdated corrections while strictly enforcing current permission epochs and legal `(scope, fact_id)` `PurgeFact` redactions (`StatusRedacted` without poisoning future distinct `fact_id` writes on the same slot). Cross-scope mandatory exceptions default to `CrossScopeWithholdBase`, withholding incomplete public base rules from unprivileged callers without leaking error hints about restricted exceptions.
 - Transition-Free Scoped Statistical & Filter Isolation (`index`): Frozen segments and Binary Fuse 8 filters are partitioned per `Scope`, and `SnapshotStatsCache` keys visibility bitmaps and scoped statistics (`N`, `df`, `avglen`) by the exact scope-restricted transition-free valid-time interval `[prev_boundary, next_boundary)` derived from committed `{v0, v1}` endpoints (never arbitrary clock buckets). Out-of-scope facts never influence `df`, BM25F scores, or filter/interval diagnostics. Adaptive Binary Fuse 8 break-even (`MinFilterVocab = 4096`) bypasses filter construction on small segments, while `SemanticCandidateProvider` (recall) and `LateRescorer` (verifying `RevisionDigest` and `ModelVersion`) activate only when lexical confidence falls below threshold.
 - Dependency-Closed & Atomic Rendering (`render`): `Polarity`, `Unit`, `Exception`, and `Provenance` are bound inseparably to `Value`. `SelectAndRender` maximizes `Coverage(S) - alpha*Redundancy(S) - beta*Energy(S)` subject to separate `EvidenceBudget` and `TotalPromptBudget` (`--max-total-context`) limits via full-string retokenization, never emitting a base rule without its active visible exceptions and qualifying conditions. Optional HTTP tokenizers and observers enforce strict loopback-only SSRF and redirect guards.
-- Six Formal Receipt Properties & Multi-Turn `L4` Safety (`receipt`): Enforces Soundness, non-vacuous Completeness, Idempotency, Isolation, CRC32 Receipt-Journal Crash Recovery (with non-mutating `OpenStoreReadOnly` for `verify`/`inspect`), and Live Pre-Dispatch / Pre-Admit Permission & `PurgeFact` Re-Checks. Offline `L0_ESTIMATED` manifests and unattested ACKs never promote to `L3_ADMITTED`. Past `L3_ADMITTED` receipts never suppress re-sending facts evicted by Turn `t` sliding-window overflow, history summarization, session fork, model/template switch, or fact revision.
+- Six Formal Receipt Properties, Two-Store Crash Reconciliation & Multi-Turn `L4` Safety (`receipt`): Enforces Soundness, non-vacuous Completeness, Idempotency, Isolation, CRC32 Receipt-Journal Crash Recovery (with non-mutating `OpenStoreReadOnly` for `verify`/`inspect` and deterministic `ReconcileWithFactLog` / `uketori reconcile` under canonical `wal -> receipt` lock ordering to heal interrupted epoch/purge/rollback transitions), and Live Pre-Dispatch / Pre-Admit Permission & `PurgeFact` Re-Checks. Offline `L0_ESTIMATED` manifests and unattested ACKs never promote to `L3_ADMITTED`. Multi-turn `VerifyContextMembershipForTurn` fails closed when `factlog` is absent, verifies full `PayloadSHA256`, `CompleteTokenDigest`, and canonical escaped atomic spans (`Prose` / `FactDSL` / `TSV`), promotes required non-`L4` turn facts to `Mandatory` under finite budgets, and re-supplies facts evicted by Turn `t` sliding-window overflow, history summarization, session fork, model/template switch, or fact revision.
 - Iterative Dinkelbach Cost-Quality Optimization (`planner`): Solves fractional `Joules per Correct Answer` (`E / q`) via iterative Dinkelbach convergence subject to precedence constraints and Lost-in-the-Middle edge placement, paired with aggregate `ComputeJCA` (`+Inf` at zero correct answers) and session-stratified paired bootstrap confidence intervals.
 
 #### What `uketori` Explicitly Does Not Guarantee
@@ -124,9 +124,11 @@ EOF
 # ./uketori admit --store ./demo_store --request-id req-l1 --attempt 1 \
 #   --attestation-file ./consumer_attestation.json --consumer-key-hex <32_BYTE_HMAC_KEY_HEX> --require-l3
 
-# 7. Inspect store metadata & receipts, and cryptographically verify WAL + receipt journals
+# 7. Inspect store metadata, reconcile any interrupted WAL/receipt transition, verify journals, and check version
 ./uketori inspect --store ./demo_store --request-id req-001
+./uketori reconcile --store ./demo_store
 ./uketori verify --store ./demo_store
+./uketori version
 ```
 
 ### 5. Deterministic Falsification Benchmarks (8 Suites)
@@ -173,10 +175,10 @@ Go 1.26 標準ライブラリのみ（外部依存ゼロ、`CGO_ENABLED=0`）で
 
 ### 2. パッケージ構成と主な機能
 
-- `factlog`：プロセス間排他ロックファイル、`BEGIN(seq, prev_hash)` からCRC32検証レコード、`END(seq, records_digest)`、`Sync()` までを備えた追記専用WAL、冪等キー検証、`(entity, attribute, scope)` 単位のCAS、および `[v0, v1)` × `[s0, s1)` のBi-Temporal MVCCを提供します。過去時点の `AsOf` 照会に対しても現在の権限エポックと `(scope, fact_id)` 単位の削除（`PurgeFact` による `StatusRedacted`、同一スロットへの後続別ID書き込みは阻害しない）を強制し、スコープをまたぐ必須例外は既定の `CrossScopeWithholdBase` によって存在秘匿のまま未承認公開を抑止します。末尾トランザクション全体のロールバック検知には外部アンカーとの照合用 `HeadAnchorDigest()` を提供します。
+- `factlog`：OSカーネル管理のプロセス間排他ロック（Linux/macOSの `flock`、Windowsの `LockFileEx`、`CGO_ENABLED=0` かつinode一致検証つきで `SIGKILL` 異常終了時もロックファイル残留デッドロックを起こさず自動解放）、`BEGIN(seq, prev_hash)` からCRC32検証レコード、`END(seq, records_digest)`、`Sync()` までを備えた追記専用WAL、冪等キー検証、`(entity, attribute, scope)` 単位のCAS、および `[v0, v1)` × `[s0, s1)` のBi-Temporal MVCCを提供します。過去時点の `AsOf` 照会に対しても現在の権限エポックと `(scope, fact_id)` 単位の削除（`PurgeFact` による `StatusRedacted`、同一スロットへの後続別ID書き込みは阻害しない）を強制し、スコープをまたぐ必須例外は既定の `CrossScopeWithholdBase` によって存在秘匿のまま未承認公開を抑止します。末尾トランザクション全体のロールバック検知には外部アンカーとの照合用 `HeadAnchorDigest()` を提供します。
 - `index`：スコープ別に分離された不変セグメントとBinary Fuse 8フィルタ、閲覧許可スコープ内の `{v0, v1}` 境界のみから遷移ゼロ区間 `[prev_boundary, next_boundary)` を厳密に導出する `SnapshotStatsCache`、語彙数4,096未満の小セグメントでフィルタ構築を自動迂回する適応型Binary Fuse 8、ハイブリッド転置リスト（インライン配列、Elias–Fano、密ビットセット）、128文書ブロック単位の厳密な最小フィールド長に基づくBlock-Max WAND / MaxScore動的枝刈り、および低語彙信頼度時にのみ候補注入（`SemanticCandidateProvider`）とリビジョン・モデルバージョン照合つき再採点（`LateRescorer` / 1-bit非対称RaBitQ）を起動する2段構成を実装しています。
 - `render`：極性、単位、例外条件、出典範囲を値と不可分な `AtomicFactGroup` として扱い、CLIおよびライブラリの双方で `SelectAndRender` によって冗長性を抑えつつ基本規則と有効な例外・条件の一括包含条件（`Closure(S) ⊆ S`）を全文再トークン化と `EvidenceBudget` / `TotalPromptBudget`（`--max-total-context`）分離のもとで最適化します。HTTP連携時はループバック限定のSSRF・リダイレクト防止を強制します。
-- `receipt` / `adapter`：健全性、非空完全性、冪等性、分離性、CRC32ジャーナル障害復旧（`verify`/`inspect` 用の非破壊 `OpenStoreReadOnly` を含む）、送信前・採用前のライブ権限および `PurgeFact` 再検証という6つの形式特性を強制し、多ターン会話窓での `L4_CONTEXT_PRESENT` 検証を提供します。
+- `receipt` / `adapter`：健全性、非空完全性、冪等性、分離性、CRC32ジャーナル障害復旧（`verify`/`inspect` 用の非破壊 `OpenStoreReadOnly`、および正準ロック順序 `wal -> receipt` のもとで中断されたエポック回転・削除・孤立レシートを修復する `uketori reconcile` / 自動リコンサイルを含む）、送信前・採用前のライブ権限および `PurgeFact` 再検証という6つの形式特性を強制し、`PayloadSHA256`・`CompleteTokenDigest`・正規エスケープスパン完全一致および有限予算下での必須昇格を伴う多ターン会話窓での `L4_CONTEXT_PRESENT` 検証を提供します。
 - `planner` / `bench`：反復Dinkelbach法による `Joules per Correct Answer` 順序最適化、正答ゼロ時に `+Inf` を返す集計 `ComputeJCA`、セッション単位の対ブートストラップ信頼区間、および全8スイートの決定論的反証ベンチマークを提供します。
 
 ### 3. 保証の範囲と非保証事項
@@ -190,6 +192,7 @@ Go 1.26 標準ライブラリのみ（外部依存ゼロ、`CGO_ENABLED=0`）で
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -v -count=1 ./...
 CGO_ENABLED=0 go build ./cmd/uketori
+./uketori version
 ./uketori bench
 ```
 
