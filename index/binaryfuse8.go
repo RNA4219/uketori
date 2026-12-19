@@ -45,7 +45,7 @@ func DefaultFilterBreakEvenPolicy() FilterBreakEvenPolicy {
 		LookupCostNs:        38.0,
 		FilterCostNs:        8.0,
 		BuildCostPerKeyNs:   65.0,
-		ExpectedTermProbesQ: 500000.0,
+		ExpectedTermProbesQ: 50000000.0,
 	}
 }
 
@@ -95,11 +95,7 @@ func BuildBinaryFuse8WithOpts(keys []string, initialSeed uint64, maxRetries int)
 		f.Checksum = f.computeCRC()
 		return f, nil
 	}
-	if maxRetries <= 0 {
-		return newFallbackFilter(len(keys)), ErrFilterBuildFailed
-	}
-
-	// Deduplicate exact key strings first.
+	// Deduplicate exact key strings first so fallback KeyCount is always accurate.
 	uniqKeys := make([]string, 0, len(keys))
 	seenStr := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
@@ -109,6 +105,9 @@ func BuildBinaryFuse8WithOpts(keys []string, initialSeed uint64, maxRetries int)
 		}
 	}
 	size := len(uniqKeys)
+	if maxRetries <= 0 {
+		return newFallbackFilter(size), ErrFilterBuildFailed
+	}
 
 	shift := computeFuseSegmentShift(size)
 	segLen := uint32(1) << shift
@@ -119,6 +118,10 @@ func BuildBinaryFuse8WithOpts(keys []string, initialSeed uint64, maxRetries int)
 	totalSegments := (capacity + segLen - 1) / segLen
 	if totalSegments < 4 {
 		totalSegments = 4
+	}
+	minSegCountLen := uint32(math.Ceil(float64(size) * 1.125))
+	for (totalSegments-2)*segLen < minSegCountLen {
+		totalSegments++
 	}
 	segCountLen := (totalSegments - 2) * segLen
 	arrayLen := totalSegments * segLen
@@ -133,6 +136,14 @@ func BuildBinaryFuse8WithOpts(keys []string, initialSeed uint64, maxRetries int)
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
 			seed = splitMix64(seed + 0x9e3779b97f4a7c15)
+			if attempt%6 == 0 {
+				totalSegments++
+				segCountLen = (totalSegments - 2) * segLen
+				arrayLen = totalSegments * segLen
+				t2count = make([]uint32, arrayLen)
+				t2hash = make([]uint64, arrayLen)
+				alone = make([]uint32, 0, arrayLen)
+			}
 		}
 
 		// Map unique strings to 64-bit hashes under seed, deduplicating 64-bit hashes.
@@ -241,15 +252,20 @@ func (f *BinaryFuse8) Verify() error {
 	if f == nil {
 		return fmt.Errorf("%w: nil filter", ErrFilterCorrupt)
 	}
-	if f.FallbackAllTrue {
-		return nil
+	if f.KeyCount < 0 {
+		return fmt.Errorf("%w: negative key count", ErrFilterCorrupt)
 	}
-	if f.KeyCount > 0 {
+	if !f.FallbackAllTrue && f.KeyCount > 0 {
 		if len(f.Fingerprints) == 0 || f.SegmentLength == 0 || f.SegmentCountLength == 0 {
 			return fmt.Errorf("%w: invalid non-empty filter dimensions", ErrFilterCorrupt)
 		}
-		maxSlot := ((f.SegmentCountLength-1)>>f.SegmentLengthShift + 2)*f.SegmentLength + f.SegmentLengthMask
-		if int(maxSlot) >= len(f.Fingerprints) {
+		if f.SegmentLengthShift < 2 || f.SegmentLengthShift > 24 ||
+			f.SegmentLength != (uint32(1)<<f.SegmentLengthShift) ||
+			f.SegmentLengthMask != f.SegmentLength-1 {
+			return fmt.Errorf("%w: inconsistent segment shift/mask invariants", ErrFilterCorrupt)
+		}
+		maxSlot := (((uint64(f.SegmentCountLength)-1)>>f.SegmentLengthShift + 2) * uint64(f.SegmentLength)) + uint64(f.SegmentLengthMask)
+		if maxSlot >= uint64(len(f.Fingerprints)) {
 			return fmt.Errorf("%w: fingerprint array shorter than addressable segment range", ErrFilterCorrupt)
 		}
 	}
@@ -277,12 +293,16 @@ func (f *BinaryFuse8) MayContain(key string) bool {
 	if f.KeyCount == 0 {
 		return false
 	}
-	if len(f.Fingerprints) == 0 || f.SegmentLength == 0 || f.SegmentCountLength == 0 {
+	if len(f.Fingerprints) == 0 || f.SegmentLength == 0 || f.SegmentCountLength == 0 ||
+		f.SegmentLengthShift < 2 || f.SegmentLengthShift > 24 ||
+		f.SegmentLength != (uint32(1)<<f.SegmentLengthShift) ||
+		f.SegmentLengthMask != f.SegmentLength-1 {
 		return true
 	}
 	h := hashKey64(key, f.Seed)
 	h0, h1, h2, fbyte := fuseLocations(h, f.SegmentCountLength, f.SegmentLengthShift, f.SegmentLengthMask)
-	if int(h2) >= len(f.Fingerprints) {
+	fpLen := uint64(len(f.Fingerprints))
+	if uint64(h0) >= fpLen || uint64(h1) >= fpLen || uint64(h2) >= fpLen {
 		return true
 	}
 	return fbyte == (f.Fingerprints[h0] ^ f.Fingerprints[h1] ^ f.Fingerprints[h2])
@@ -290,7 +310,7 @@ func (f *BinaryFuse8) MayContain(key string) bool {
 
 func (f *BinaryFuse8) computeCRC() uint32 {
 	h := crc32.NewIEEE()
-	var hdr [26]byte
+	var hdr [30]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], f.Seed)
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(f.KeyCount))
 	binary.LittleEndian.PutUint32(hdr[16:20], f.SegmentLength)
@@ -299,6 +319,7 @@ func (f *BinaryFuse8) computeCRC() uint32 {
 	if f.FallbackAllTrue {
 		hdr[25] = 1
 	}
+	binary.LittleEndian.PutUint32(hdr[26:30], f.SegmentLengthMask)
 	_, _ = h.Write(hdr[:])
 	_, _ = h.Write(f.Fingerprints)
 	return h.Sum32()

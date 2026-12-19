@@ -53,6 +53,8 @@ func sampleRender(t *testing.T, tok render.Tokenizer, budget render.BudgetSpec) 
 	return res
 }
 
+var testHMACKey = []byte("uketori-test-hmac-secret-key-32b!")
+
 func TestTwoPhaseDeliveryStateMachineAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	store, err := OpenStore(dir)
@@ -60,8 +62,11 @@ func TestTwoPhaseDeliveryStateMachineAndPersistence(t *testing.T) {
 		t.Fatalf("OpenStore: %v", err)
 	}
 	defer store.Close()
+	if err := store.SetAttestationKey(testHMACKey); err != nil {
+		t.Fatal(err)
+	}
 
-	tok := render.NewByteEstimator()
+	tok := render.NewMergePairTokenizer("exact-test-tok-v1", nil)
 	rendered := sampleRender(t, tok, render.FullBudget(0))
 
 	// 1. Prepare -> state PREPARED, 0 facts marked admitted.
@@ -126,15 +131,26 @@ func TestTwoPhaseDeliveryStateMachineAndPersistence(t *testing.T) {
 		t.Fatalf("expected DISPATCHED with 0 admitted facts, got %+v err=%v", dispRec, err)
 	}
 
+	att2, err := NewSignedInEngineAttestation(
+		testHMACKey,
+		"in-engine-v1",
+		tok.Capabilities().ID,
+		"req-1",
+		2,
+		rendered.Tokenization.IDs,
+		rec2.Manifest.PayloadByteLen,
+		false,
+		1,
+		1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	admRec, err := store.RecordAdmission(AdmissionAck{
-		RequestID:           "req-1",
-		Attempt:             2,
-		AcceptedTokenDigest: rec2.Manifest.CompleteTokenDigest,
-		AcceptedTokenCount:  rec2.Manifest.TotalTokens,
-		AcceptedByteLen:     rec2.Manifest.PayloadByteLen,
-		PermissionEpoch:     1,
-		ContextEpoch:        1,
-		ConsumerVerified:    true,
+		RequestID:        "req-1",
+		Attempt:          2,
+		ConsumerVerified: true,
+		Attestation:      &att2,
 	})
 	if err != nil {
 		t.Fatalf("RecordAdmission: %v", err)
@@ -143,17 +159,42 @@ func TestTwoPhaseDeliveryStateMachineAndPersistence(t *testing.T) {
 		t.Fatalf("expected ADMITTED with 2 facts, got %+v", admRec)
 	}
 
-	// Duplicate identical ACK is idempotent and does not double-append facts.
-	dupRec, err := store.RecordAdmission(AdmissionAck{
+	// Duplicate identical ACK is idempotent and does not double-append facts; unverified ACK on ADMITTED must fail!
+	dupRec, err := store.RecordAdmissionWithAttestation(att2)
+	if err != nil || len(dupRec.AdmittedFacts) != 2 || dupRec.DuplicateAckCount != 1 {
+		t.Fatalf("unexpected duplicate ACK result: %+v err=%v", dupRec, err)
+	}
+	if _, err := store.RecordAdmission(AdmissionAck{
+		RequestID:        "req-1",
+		Attempt:          2,
+		ConsumerVerified: false,
+	}); !errors.Is(err, ErrConflictingAck) {
+		t.Fatalf("expected ErrConflictingAck when trying to downgrade ADMITTED to UNVERIFIED_SENT, got %v", err)
+	}
+
+	// Unattested ConsumerVerified=true without signed Attestation MUST fail closed with ErrInsufficientAssurance!
+	if _, err := store.RecordAdmission(AdmissionAck{
 		RequestID:           "req-1",
 		Attempt:             2,
 		AcceptedTokenDigest: rec2.Manifest.CompleteTokenDigest,
-		PermissionEpoch:     1,
-		ContextEpoch:        1,
 		ConsumerVerified:    true,
-	})
-	if err != nil || len(dupRec.AdmittedFacts) != 2 || dupRec.DuplicateAckCount != 1 {
-		t.Fatalf("unexpected duplicate ACK result: %+v err=%v", dupRec, err)
+	}); !errors.Is(err, ErrInsufficientAssurance) {
+		t.Fatalf("expected ErrInsufficientAssurance on unattested ConsumerVerified=true, got %v", err)
+	}
+
+	// Offline L0_ESTIMATED manifest (ByteEstimator) MUST NEVER promote to L3_ADMITTED even with HMAC key!
+	l0Rendered := sampleRender(t, render.NewByteEstimator(), render.FullBudget(0))
+	if _, err := store.Prepare(PrepareRequest{
+		RequestID: "req-l0-est",
+		Attempt:   1,
+		Scope:     "tenant:prod",
+		Rendered:  l0Rendered,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	l0Att, _ := NewSignedInEngineAttestation(testHMACKey, "in-engine-v1", l0Rendered.Tokenization.TokenizerID, "req-l0-est", 1, l0Rendered.Tokenization.IDs, len(l0Rendered.FinalPrompt), false, 1, 1)
+	if _, err := store.RecordAdmissionWithAttestation(l0Att); !errors.Is(err, ErrInsufficientAssurance) {
+		t.Fatalf("expected ErrInsufficientAssurance promoting L0_ESTIMATED manifest to L3, got %v", err)
 	}
 
 	// 4. Unverified downstream consumer stays UNVERIFIED_SENT with 0 facts delivered.
@@ -194,13 +235,13 @@ func TestTwoPhaseDeliveryStateMachineAndPersistence(t *testing.T) {
 		AcceptedTokenDigest: "0000deadbeef",
 		PermissionEpoch:     1,
 		ContextEpoch:        1,
-		ConsumerVerified:    true,
+		ConsumerVerified:    false,
 	})
 	if !errors.Is(err, ErrTokenDigestMismatch) || badRec.State != StateInvalidated || len(badRec.AdmittedFacts) != 0 {
 		t.Fatalf("expected ErrTokenDigestMismatch + INVALIDATED + 0 facts, got err=%v rec=%+v", err, badRec)
 	}
 
-	// 6. Scope epoch revocation invalidates previously ADMITTED receipts in that scope.
+	// 6. Scope epoch revocation invalidates previously ADMITTED/UNVERIFIED_SENT receipts in that scope.
 	invCount, err := store.RevokeScopeEpoch("tenant:prod", 2)
 	if err != nil || invCount < 2 {
 		t.Fatalf("expected RevokeScopeEpoch to invalidate receipts, got count=%d err=%v", invCount, err)
@@ -240,7 +281,11 @@ func TestSixFormalReceiptPropertiesAndJournalCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetAttestationKey(testHMACKey); err != nil {
+		t.Fatal(err)
+	}
 	store.BindPermissionEpochSource(lg.ScopeEpoch)
+	store.BindFactPurgeChecker(lg.IsFactPurged)
 
 	tok := render.NewMergePairTokenizer("exact-tok-v1", nil)
 	rendered := sampleRender(t, tok, render.FullBudget(0))
@@ -261,7 +306,8 @@ func TestSixFormalReceiptPropertiesAndJournalCrashRecovery(t *testing.T) {
 		t.Fatalf("expected L1_TOKENIZED on exact tokenizer prepare, got %s", prep.Assurance)
 	}
 
-	att := NewInEngineAttestation(
+	att, err := NewSignedInEngineAttestation(
+		testHMACKey,
 		"in-engine-test",
 		tok.Capabilities().ID,
 		"prop-req-1",
@@ -272,6 +318,9 @@ func TestSixFormalReceiptPropertiesAndJournalCrashRecovery(t *testing.T) {
 		1,
 		1,
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	adm, err := store.RecordAdmissionWithAttestation(att)
 	if err != nil {
 		t.Fatalf("RecordAdmissionWithAttestation: %v", err)
@@ -291,7 +340,7 @@ func TestSixFormalReceiptPropertiesAndJournalCrashRecovery(t *testing.T) {
 	}
 
 	// Property 4 (Isolation): ACK for unrelated request or wrong attempt never mutates prop-req-1.
-	otherAtt := NewInEngineAttestation("in-engine-test", tok.Capabilities().ID, "other-req", 99, rendered.Tokenization.IDs, len(rendered.FinalPrompt), false, 1, 1)
+	otherAtt, _ := NewSignedInEngineAttestation(testHMACKey, "in-engine-test", tok.Capabilities().ID, "other-req", 99, rendered.Tokenization.IDs, len(rendered.FinalPrompt), false, 1, 1)
 	if _, err := store.RecordAdmissionWithAttestation(otherAtt); !errors.Is(err, ErrReceiptNotFound) {
 		t.Fatalf("expected ErrReceiptNotFound for unknown request, got %v", err)
 	}
@@ -336,14 +385,29 @@ func TestSixFormalReceiptPropertiesAndJournalCrashRecovery(t *testing.T) {
 	if _, _, err := lg.RotateScopeEpoch("tenant:prod", "rot-live-2"); err != nil {
 		t.Fatal(err)
 	}
-	attEp2 := NewInEngineAttestation("in-engine-test", tok.Capabilities().ID, "prop-preadmit-revoke", 1, rendered.Tokenization.IDs, len(rendered.FinalPrompt), false, 2, 1)
+	attEp2, _ := NewSignedInEngineAttestation(testHMACKey, "in-engine-test", tok.Capabilities().ID, "prop-preadmit-revoke", 1, rendered.Tokenization.IDs, len(rendered.FinalPrompt), false, 2, 1)
 	if _, err := store.RecordAdmissionWithAttestation(attEp2); !errors.Is(err, ErrEpochMismatch) {
 		t.Fatalf("expected pre-admit permission check to reject with ErrEpochMismatch, got %v", err)
 	}
+
+	// Verify PurgeFact blocks in-flight Prepare -> Purge -> Admit and invalidates ADMITTED receipts!
+	_, _ = store.Prepare(PrepareRequest{
+		RequestID: "prop-purge-block", Attempt: 1, Scope: "tenant:prod",
+		PermissionEpoch: 3, ContextEpoch: 1, Rendered: rendered,
+	})
+	if _, err := lg.PurgeFact("f1", "tenant:prod", "legal-erasure", ""); err != nil {
+		t.Fatal(err)
+	}
+	attPurge, _ := NewSignedInEngineAttestation(testHMACKey, "in-engine-test", tok.Capabilities().ID, "prop-purge-block", 1, rendered.Tokenization.IDs, len(rendered.FinalPrompt), false, 3, 1)
+	if _, err := store.RecordAdmissionWithAttestation(attPurge); !errors.Is(err, ErrPurgedFact) {
+		t.Fatalf("expected ErrPurgedFact on Prepare -> PurgeFact -> Admit, got %v", err)
+	}
+	if _, err := store.InvalidatePurgedFact("tenant:prod", "f1"); err != nil {
+		t.Fatal(err)
+	}
 	_ = store.Close()
 
-	// Property 5 (Durable Crash Recovery): append torn trailing line without newline -> recovers cleanly;
-	// corrupt mid-journal line -> fails closed with ErrCorruptReceiptJournal!
+	// Property 5 (Durable Crash Recovery & Read-Only Torn-Tail Non-Mutation):
 	jPath := filepath.Join(dir, "receipts.jsonl")
 	cleanJournal, err := os.ReadFile(jPath)
 	if err != nil {
@@ -352,6 +416,17 @@ func TestSixFormalReceiptPropertiesAndJournalCrashRecovery(t *testing.T) {
 	tornJournal := append(append([]byte(nil), cleanJournal...), []byte(`{"kind":"receipt","crc32":123`)...)
 	if err := os.WriteFile(jPath, tornJournal, 0o644); err != nil {
 		t.Fatal(err)
+	}
+	// OpenStoreReadOnly MUST fail closed on torn tail WITHOUT truncating the file on disk!
+	if roStore, err := OpenStoreReadOnly(dir); !errors.Is(err, ErrCorruptReceiptJournal) {
+		if roStore != nil {
+			_ = roStore.Close()
+		}
+		t.Fatalf("expected OpenStoreReadOnly to reject torn tail with ErrCorruptReceiptJournal, got %v", err)
+	}
+	afterRO, _ := os.ReadFile(jPath)
+	if len(afterRO) != len(tornJournal) {
+		t.Fatalf("OpenStoreReadOnly mutated torn journal on disk (%d -> %d)", len(tornJournal), len(afterRO))
 	}
 	recovStore, err := OpenStore(dir)
 	if err != nil {
@@ -409,7 +484,9 @@ func TestMultiTurnL4ContextSummarizationAndPostAdditionWindowEviction(t *testing
 	tok := render.NewMergePairTokenizer("exact-l4-tok", nil)
 	renderer := render.NewRenderer(tok)
 	store := NewMemoryStore()
+	_ = store.SetAttestationKey(testHMACKey)
 	store.BindPermissionEpochSource(lg.ScopeEpoch)
+	store.BindFactPurgeChecker(lg.IsFactPurged)
 
 	// Turn 1: Admit fact-A at L3_ADMITTED.
 	t1Render, err := renderer.Render(render.RenderRequest{
@@ -422,9 +499,10 @@ func TestMultiTurnL4ContextSummarizationAndPostAdditionWindowEviction(t *testing
 	t1Rec, _ := store.Prepare(PrepareRequest{
 		RequestID: "turn-1", Attempt: 1, Scope: "prod", PermissionEpoch: 1, ContextEpoch: 1, ModelID: "m1", Rendered: t1Render,
 	})
-	t1Rec, err = store.RecordAdmissionWithAttestation(NewInEngineAttestation(
-		"in-eng", tok.Capabilities().ID, "turn-1", 1, t1Render.Tokenization.IDs, len(t1Render.FinalPrompt), false, 1, 1,
-	))
+	t1Att, _ := NewSignedInEngineAttestation(
+		testHMACKey, "in-eng", tok.Capabilities().ID, "turn-1", 1, t1Render.Tokenization.IDs, len(t1Render.FinalPrompt), false, 1, 1,
+	)
+	t1Rec, err = store.RecordAdmissionWithAttestation(t1Att)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,9 +518,10 @@ func TestMultiTurnL4ContextSummarizationAndPostAdditionWindowEviction(t *testing
 	t2Rec, _ := store.Prepare(PrepareRequest{
 		RequestID: "turn-2", Attempt: 1, Scope: "prod", PermissionEpoch: 1, ContextEpoch: 1, ModelID: "m1", Rendered: t2Render,
 	})
-	t2Rec, _ = store.RecordAdmissionWithAttestation(NewInEngineAttestation(
-		"in-eng", tok.Capabilities().ID, "turn-2", 1, t2Render.Tokenization.IDs, len(t2Render.FinalPrompt), false, 1, 1,
-	))
+	t2Att, _ := NewSignedInEngineAttestation(
+		testHMACKey, "in-eng", tok.Capabilities().ID, "turn-2", 1, t2Render.Tokenization.IDs, len(t2Render.FinalPrompt), false, 1, 1,
+	)
+	t2Rec, _ = store.RecordAdmissionWithAttestation(t2Att)
 	win.AppendAdmittedTurn(2, t2Rec, t2Render.FinalPrompt, t2Render.Tokenization.IDs)
 
 	// Short Turn 2.5 query about fact-A while Turn 1 is STILL verbatim inside ContextWindowLimitTokens:

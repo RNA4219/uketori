@@ -467,3 +467,93 @@ func TestNonAdditiveBPERetokenizationAndOverlappingTokenSpan(t *testing.T) {
 		t.Fatalf("expected 11 strict upper-bound tokens, got %d err=%v", stRes.Count(), err)
 	}
 }
+
+func TestHardenedLoopbackSSRFQuotesAndLargeSelectorPool(t *testing.T) {
+	// 1. Non-loopback endpoints MUST be rejected before sending any HTTP request.
+	for _, blocked := range []string{
+		"http://192.0.2.10:8080",
+		"http://10.0.0.1:8080",
+		"http://user:pass@127.0.0.1:8080",
+		"ftp://127.0.0.1:8080",
+	} {
+		if _, err := ValidateLoopbackEndpoint(blocked, false); !errors.Is(err, ErrEndpointNotLoopback) {
+			t.Fatalf("expected ErrEndpointNotLoopback for %q, got %v", blocked, err)
+		}
+		tok := NewLlamaCppTokenizer(blocked, "blocked-tok", 100*time.Millisecond)
+		if tok.Capabilities().Available {
+			t.Fatalf("expected Available=false on non-loopback endpoint %q", blocked)
+		}
+		if _, err := tok.Tokenize("secret"); !errors.Is(err, ErrTokenizerUnavailable) {
+			t.Fatalf("expected ErrTokenizerUnavailable on non-loopback Tokenize(%q), got %v", blocked, err)
+		}
+	}
+
+	// 2. HTTP 302 redirect from loopback to external target MUST be blocked.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://192.0.2.99:8080/tokenize", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirTok := NewLlamaCppTokenizer(redirSrv.URL, "redir-tok", 500*time.Millisecond)
+	if _, err := redirTok.Tokenize("probe"); err == nil {
+		t.Fatalf("expected HTTP redirect on LlamaCppTokenizer to fail closed")
+	}
+
+	// 3. Quotes, backslashes, and delimiters inside facts must render across all formats without false qualifier errors.
+	renderer := NewRenderer(NewByteEstimator())
+	quotedGroup := AtomicFactGroup{
+		FactID:        "q-1",
+		RevDigest:     "rev-q-1",
+		Entity:        `svc\"core"`,
+		Attribute:     `rule(a=1,b=2)`,
+		Value:         `"quoted"\value`,
+		Unit:          "ms",
+		Polarity:      "affirmative",
+		Exception:     `unless key="admin"`,
+		ProvenanceURI: "doc://q",
+		ProvenanceRev: "v1",
+		ByteSpan:      [2]int64{0, 12},
+	}
+	resQ, err := renderer.Render(RenderRequest{
+		SystemPrompt: "S",
+		UserQuery:    "Q",
+		Format:       FormatAdaptive,
+		Budget:       FullBudget(0),
+		Groups:       []AtomicFactGroup{quotedGroup},
+	})
+	if err != nil || len(resQ.AdmittedGroups) != 1 {
+		t.Fatalf("quoted/backslash group failed FormatAdaptive: err=%v admitted=%d", err, len(resQ.AdmittedGroups))
+	}
+
+	// 4. Negative MaxTotalContext must fail closed; >64 candidates with MaxExactSearchSize=66 must not overflow uint64<<64.
+	if _, err := renderer.Render(RenderRequest{
+		SystemPrompt: "S",
+		UserQuery:    "Q",
+		Budget:       BudgetSpec{MaxAddedTokens: 100, MaxTotalContext: -1},
+	}); !errors.Is(err, ErrInsufficientBudget) {
+		t.Fatalf("expected ErrInsufficientBudget on negative MaxTotalContext, got %v", err)
+	}
+
+	many := make([]EvidenceCandidate, 66)
+	for i := range many {
+		many[i] = EvidenceCandidate{
+			Group: AtomicFactGroup{
+				FactID: fmt.Sprintf("m-%02d", i), RevDigest: fmt.Sprintf("rm-%02d", i),
+				Entity: "e", Attribute: fmt.Sprintf("a%d", i), Value: "1", Unit: "u",
+				Polarity: "affirmative", Exception: "none", ProvenanceURI: "p", ProvenanceRev: "1",
+				ByteSpan: [2]int64{0, 1},
+			},
+			Utility: 1.0,
+		}
+	}
+	pol66 := DefaultSelectionPolicy()
+	pol66.MaxExactSearchSize = 66
+	sel66, err := renderer.SelectAndRender(RenderRequest{
+		SystemPrompt: "S",
+		UserQuery:    "Q",
+		Format:       FormatProse,
+		Budget:       TokensBudget(90),
+	}, many, &pol66)
+	if err != nil || len(sel66.SelectedCandidates) == 0 {
+		t.Fatalf("SelectAndRender >64 candidates failed: err=%v selected=%d", err, len(sel66.SelectedCandidates))
+	}
+}

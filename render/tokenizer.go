@@ -12,7 +12,9 @@ import (
 	"hash/fnv"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,7 +25,87 @@ var (
 	ErrInvalidRenderUTF8 = errors.New("render: invalid UTF-8 input")
 	// ErrTokenizerUnavailable indicates an external tokenizer endpoint failed or timed out.
 	ErrTokenizerUnavailable = errors.New("render: external tokenizer unavailable")
+	// ErrEndpointNotLoopback indicates an unauthenticated external HTTP endpoint was rejected to prevent SSRF/prompt exfiltration.
+	ErrEndpointNotLoopback = errors.New("render: external HTTP endpoint must be loopback (127.0.0.1, ::1, or localhost)")
 )
+
+// ValidateLoopbackEndpoint strictly validates that rawURL uses http or https, carries no userinfo credentials,
+// and targets a loopback address (127.0.0.1, ::1, or localhost resolving strictly to loopback IPs).
+func ValidateLoopbackEndpoint(rawURL string, allowAuthenticatedRemote bool) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty endpoint URL", ErrEndpointNotLoopback)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrEndpointNotLoopback, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrEndpointNotLoopback, u.Scheme)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: URL userinfo credentials disallowed", ErrEndpointNotLoopback)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("%w: missing hostname", ErrEndpointNotLoopback)
+	}
+	if allowAuthenticatedRemote {
+		return u, nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsLoopback() {
+			return nil, fmt.Errorf("%w: IP %s is not loopback", ErrEndpointNotLoopback, host)
+		}
+		return u, nil
+	}
+	if !strings.EqualFold(host, "localhost") {
+		return nil, fmt.Errorf("%w: host %q must be loopback", ErrEndpointNotLoopback, host)
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("%w: cannot verify localhost loopback resolution", ErrEndpointNotLoopback)
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return nil, fmt.Errorf("%w: localhost resolved to non-loopback IP %s", ErrEndpointNotLoopback, ip.String())
+		}
+	}
+	return u, nil
+}
+
+// NewLoopbackHTTPClient returns an HTTP client hardened against redirect-based SSRF and DNS rebinding.
+// Request timeouts should be governed by context.WithTimeout on each request.
+func NewLoopbackHTTPClient(allowAuthenticatedRemote bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if allowAuthenticatedRemote {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid dial address %q", ErrEndpointNotLoopback, addr)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("%w: failed to resolve %q", ErrEndpointNotLoopback, host)
+			}
+			for _, ipAddr := range ips {
+				if !ipAddr.IP.IsLoopback() {
+					return nil, fmt.Errorf("%w: resolved non-loopback IP %s", ErrEndpointNotLoopback, ipAddr.IP.String())
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return fmt.Errorf("%w: HTTP redirects disallowed on inference endpoints", ErrEndpointNotLoopback)
+		},
+	}
+}
 
 // TokenizerCapabilities explicitly declares whether a tokenizer produces exact model token IDs,
 // a heuristic byte estimate (L0_ESTIMATED), or a strict offline 1-byte=1-token upper bound.
@@ -157,11 +239,10 @@ func (b *ByteEstimator) Tokenize(text string) (Tokenization, error) {
 
 	byteCursor := 0
 	for t := 0; t < target; t++ {
-		wStart := (float64(t) / float64(target)) * totalW
 		wEnd := (float64(t+1) / float64(target)) * totalW
 
-		for byteCursor+1 < nBytes && cumWeight[byteCursor+1] <= wStart {
-			byteCursor++
+		if byteCursor >= nBytes {
+			byteCursor = nBytes - 1
 		}
 		startB := byteCursor
 		endB := startB + 1
@@ -180,6 +261,12 @@ func (b *ByteEstimator) Tokenize(text string) (Tokenization, error) {
 		_, _ = h.Write(ordBuf[:])
 		_, _ = h.Write([]byte(text[startB:endB]))
 		ids[t] = h.Sum32()
+
+		if endB > startB && cumWeight[endB] <= wEnd+1e-12 && endB < nBytes {
+			byteCursor = endB
+		} else if endB > startB+1 {
+			byteCursor = endB - 1
+		}
 	}
 
 	return Tokenization{
@@ -249,16 +336,19 @@ func (m *MergePairTokenizer) Tokenize(text string) (Tokenization, error) {
 }
 
 // LlamaCppTokenizer is an optional HTTP client for llama.cpp's POST /tokenize endpoint.
+// By default, only loopback endpoints (127.0.0.1, ::1, localhost) are permitted so prompt evidence
+// is never exfiltrated to remote network hosts via an untrusted URL parameter.
 type LlamaCppTokenizer struct {
-	BaseURL      string
-	TokenizerID  string
-	AddSpecial   bool
-	ParseSpecial bool
-	Timeout      time.Duration
-	Client       *http.Client
+	BaseURL                  string
+	TokenizerID              string
+	AddSpecial               bool
+	ParseSpecial             bool
+	AllowAuthenticatedRemote bool
+	Timeout                  time.Duration
+	Client                   *http.Client
 }
 
-// NewLlamaCppTokenizer configures an optional HTTP tokenizer targeting a llama-server instance.
+// NewLlamaCppTokenizer configures an optional HTTP tokenizer targeting a local llama-server instance.
 func NewLlamaCppTokenizer(baseURL, tokenizerID string, timeout time.Duration) *LlamaCppTokenizer {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
@@ -272,18 +362,26 @@ func NewLlamaCppTokenizer(baseURL, tokenizerID string, timeout time.Duration) *L
 		AddSpecial:   false,
 		ParseSpecial: true,
 		Timeout:      timeout,
-		Client:       &http.Client{Timeout: timeout},
+		Client:       NewLoopbackHTTPClient(false),
 	}
 }
 
-// Capabilities probes POST /tokenize with an empty payload to report live availability truthfully.
+// Capabilities probes POST /tokenize on a verified loopback endpoint to report live availability truthfully.
 func (l *LlamaCppTokenizer) Capabilities() TokenizerCapabilities {
+	tokID := "llamacpp-http-v1"
+	if l != nil && l.TokenizerID != "" {
+		tokID = l.TokenizerID
+	}
 	caps := TokenizerCapabilities{
-		ID:                   l.TokenizerID,
+		ID:                   tokID,
 		ExactModelTokens:     true,
 		ConservativeEstimate: false,
 	}
 	if l == nil || l.BaseURL == "" {
+		return caps
+	}
+	if _, err := ValidateLoopbackEndpoint(l.BaseURL, l.AllowAuthenticatedRemote); err != nil {
+		caps.Available = false
 		return caps
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), l.effectiveTimeout())
@@ -294,21 +392,29 @@ func (l *LlamaCppTokenizer) Capabilities() TokenizerCapabilities {
 		return caps
 	}
 	caps.Available = true
-	caps.SupportsByteSpans = len(res.ByteSpans) == len(res.IDs)
+	caps.SupportsByteSpans = res.ByteSpans != nil && len(res.ByteSpans) == len(res.IDs)
 	return caps
 }
 
-// Tokenize calls POST /tokenize on the configured llama.cpp server.
+// Tokenize calls POST /tokenize on the configured llama.cpp server after loopback validation.
 func (l *LlamaCppTokenizer) Tokenize(text string) (Tokenization, error) {
+	return l.TokenizeContext(context.Background(), text)
+}
+
+// TokenizeContext calls POST /tokenize respecting caller context cancellation and strict loopback SSRF guards.
+func (l *LlamaCppTokenizer) TokenizeContext(ctx context.Context, text string) (Tokenization, error) {
 	if !utf8.ValidString(text) {
 		return Tokenization{}, ErrInvalidRenderUTF8
 	}
 	if l == nil || l.BaseURL == "" {
 		return Tokenization{}, fmt.Errorf("%w: empty base URL", ErrTokenizerUnavailable)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), l.effectiveTimeout())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, l.effectiveTimeout())
 	defer cancel()
-	return l.tokenizeWithContext(ctx, text)
+	return l.tokenizeWithContext(reqCtx, text)
 }
 
 func (l *LlamaCppTokenizer) effectiveTimeout() time.Duration {
@@ -319,6 +425,12 @@ func (l *LlamaCppTokenizer) effectiveTimeout() time.Duration {
 }
 
 func (l *LlamaCppTokenizer) tokenizeWithContext(ctx context.Context, text string) (Tokenization, error) {
+	u, err := ValidateLoopbackEndpoint(l.BaseURL, l.AllowAuthenticatedRemote)
+	if err != nil {
+		return Tokenization{}, fmt.Errorf("%w: %v", ErrTokenizerUnavailable, err)
+	}
+	endpoint := u.JoinPath("tokenize").String()
+
 	reqBody, err := json.Marshal(map[string]any{
 		"content":       text,
 		"add_special":   l.AddSpecial,
@@ -329,15 +441,16 @@ func (l *LlamaCppTokenizer) tokenizeWithContext(ctx context.Context, text string
 		return Tokenization{}, err
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, l.BaseURL+"/tokenize", bytes.NewReader(reqBody))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return Tokenization{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := l.Client
-	if client == nil {
-		client = &http.Client{Timeout: l.effectiveTimeout()}
+	// Always enforce redirect-blocking loopback dialer unless AllowAuthenticatedRemote is explicitly enabled with custom client.
+	client := NewLoopbackHTTPClient(l.AllowAuthenticatedRemote)
+	if l.AllowAuthenticatedRemote && l.Client != nil {
+		client = l.Client
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -360,6 +473,7 @@ func (l *LlamaCppTokenizer) tokenizeWithContext(ctx context.Context, text string
 		return Tokenization{}, fmt.Errorf("%w: invalid response JSON: %v", ErrTokenizerUnavailable, err)
 	}
 
+	textBytes := []byte(text)
 	ids := make([]uint32, 0, len(envelope.Tokens))
 	spans := make([][2]int, 0, len(envelope.Tokens))
 	cursor := 0
@@ -382,41 +496,40 @@ func (l *LlamaCppTokenizer) tokenizeWithContext(ctx context.Context, text string
 		}
 		ids = append(ids, obj.ID)
 
+		if !allPiecesMatched {
+			continue
+		}
 		pieceBytes, ok := decodeLlamaPiece(obj.Piece)
 		if !ok {
 			allPiecesMatched = false
 			continue
 		}
 		if len(pieceBytes) == 0 {
-			pos := cursor
-			if pos >= len(text) && len(text) > 0 {
-				pos = len(text) - 1
-			}
-			spans = append(spans, [2]int{pos, pos})
+			spans = append(spans, [2]int{cursor, cursor})
 			continue
 		}
-		if cursor+len(pieceBytes) <= len(text) && text[cursor:cursor+len(pieceBytes)] == string(pieceBytes) {
+		if bytes.HasPrefix(textBytes[cursor:], pieceBytes) {
 			spans = append(spans, [2]int{cursor, cursor + len(pieceBytes)})
 			cursor += len(pieceBytes)
-		} else if idx := strings.Index(text[cursor:], string(pieceBytes)); idx >= 0 {
-			start := cursor + idx
-			spans = append(spans, [2]int{start, start + len(pieceBytes)})
-			cursor = start + len(pieceBytes)
 		} else {
 			allPiecesMatched = false
 		}
 	}
 
-	// If server omitted with_pieces (plain integer array), assign conservative proportional spans over text.
-	if (!allPiecesMatched || len(spans) != len(ids)) && len(ids) > 0 && len(text) > 0 {
-		spans = proportionalByteSpans(len(text), len(ids))
+	// Never synthesize fake proportional spans when piece bytes do not reconstruct text byte-for-byte.
+	if !allPiecesMatched || cursor != len(textBytes) || len(spans) != len(ids) {
+		spans = nil
 	}
 
+	tokID := l.TokenizerID
+	if tokID == "" {
+		tokID = "llamacpp-http-v1"
+	}
 	return Tokenization{
-		TokenizerID:         l.TokenizerID,
+		TokenizerID:         tokID,
 		IDs:                 ids,
 		ByteSpans:           spans,
-		CompleteTokenDigest: ComputeTokenDigest(l.TokenizerID, ids),
+		CompleteTokenDigest: ComputeTokenDigest(tokID, ids),
 	}, nil
 }
 
@@ -560,20 +673,25 @@ func (f *FixedGroupCostTokenizer) Tokenize(text string) (Tokenization, error) {
 	var spans [][2]int
 
 	for i := 0; i < f.baseTokens; i++ {
-		end := 0
-		if len(text) > 0 {
-			end = 1
-		}
 		ids = append(ids, uint32(10+i))
-		spans = append(spans, [2]int{0, end})
+		spans = append(spans, [2]int{0, 0})
 	}
 
-	// Scan lines in deterministic byte order to locate rendered groups and emit their exact configured token costs.
+	// Scan lines in deterministic byte order to locate rendered groups and emit their exact configured token costs
+	// while covering any non-group shell/header lines with zero-added-cost span tokens so every byte is covered.
 	offset := 0
 	for _, line := range strings.SplitAfter(text, "\n") {
+		if len(line) == 0 {
+			continue
+		}
 		lineStart := offset
 		lineEnd := offset + len(line)
 		offset = lineEnd
+
+		contentEnd := lineEnd
+		for contentEnd > lineStart && (text[contentEnd-1] == '\n' || text[contentEnd-1] == '\r') {
+			contentEnd--
+		}
 
 		matchedID := ""
 		matchedCost := 0
@@ -585,14 +703,19 @@ func (f *FixedGroupCostTokenizer) Tokenize(text string) (Tokenization, error) {
 				}
 			}
 		}
-		if matchedID != "" && matchedCost > 0 {
+		if matchedID != "" && matchedCost > 0 && contentEnd > lineStart {
 			h := fnv.New32a()
 			_, _ = h.Write([]byte(matchedID))
 			baseID := h.Sum32()
-			subSpans := proportionalByteSpans(lineEnd-lineStart, matchedCost)
+			subSpans := proportionalByteSpans(contentEnd-lineStart, matchedCost)
 			for k := 0; k < matchedCost; k++ {
+				s := lineStart + subSpans[k][0]
+				e := lineStart + subSpans[k][1]
+				if k == matchedCost-1 {
+					e = contentEnd
+				}
 				ids = append(ids, baseID+uint32(k))
-				spans = append(spans, [2]int{lineStart + subSpans[k][0], lineStart + subSpans[k][1]})
+				spans = append(spans, [2]int{s, e})
 			}
 		}
 	}
@@ -606,7 +729,7 @@ func (f *FixedGroupCostTokenizer) Tokenize(text string) (Tokenization, error) {
 }
 
 func lineMatchesFactID(line, fid string) bool {
-	return strings.HasPrefix(line, "- Fact "+fid+" ") ||
-		strings.HasPrefix(line, "fact(id="+fid+",") ||
-		strings.HasPrefix(line, fid+"\t")
+	return strings.HasPrefix(line, "- Fact "+escapeInline(fid)+" ") ||
+		strings.HasPrefix(line, "fact(id="+escapeDSL(fid)+",") ||
+		strings.HasPrefix(line, escapeTSV(fid)+"\t")
 }

@@ -1,6 +1,7 @@
 package receipt
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -9,11 +10,17 @@ import (
 	"github.com/RNA4219/uketori/render"
 )
 
+// MinAttestationKeyBytes is the minimum HMAC-SHA256 secret key length (128 bits) required to mint or verify L3 attestations.
+const MinAttestationKeyBytes = 16
+
 var (
-	// ErrInsufficientAssurance indicates an operation attempted to enter ADMITTED without a valid L3 in-engine attestation.
-	ErrInsufficientAssurance = errors.New("receipt: ADMITTED requires verified L3 in-engine token-sequence attestation")
-	// ErrForgedAttestation indicates a ConsumerAttestation failed structural witness verification.
-	ErrForgedAttestation = errors.New("receipt: invalid or unattested consumer token-sequence witness")
+	// ErrInsufficientAssurance indicates an operation attempted to enter ADMITTED without a valid L3 in-engine attestation
+	// or attempted to promote an offline L0_ESTIMATED manifest to L3_ADMITTED.
+	ErrInsufficientAssurance = errors.New("receipt: ADMITTED requires verified L3 HMAC in-engine token-sequence attestation on an exact L1 manifest")
+	// ErrForgedAttestation indicates a ConsumerAttestation failed HMAC-SHA256 or structural witness verification.
+	ErrForgedAttestation = errors.New("receipt: invalid, unauthenticated, or forged consumer token-sequence witness")
+	// ErrMissingAttestationKey indicates an L3 attestation was minted or verified without a >= 16-byte HMAC secret key.
+	ErrMissingAttestationKey = errors.New("receipt: L3 in-engine attestation requires a >= 16-byte HMAC secret key")
 )
 
 // AssuranceLevel formalizes the 5-tier epistemic delivery assurance hierarchy (L0..L4).
@@ -31,12 +38,17 @@ const (
 	// L2_DISPATCHED is a synonym at tier L2 for HTTP 200 dispatch without post-template token digest proof.
 	L2_DISPATCHED AssuranceLevel = 2
 	// L3_ADMITTED indicates the inference consumer runtime itself computed SHA256(final_accepted_token_ids)
-	// over the exact post-template, post-special-token, post-server-truncation token array.
+	// over the exact post-template, post-special-token, post-server-truncation token array and signed it with its HMAC key.
 	L3_ADMITTED AssuranceLevel = 3
 	// L4_CONTEXT_PRESENT indicates verified survival of the complete atomic group span inside the post-addition,
 	// post-sliding-window-truncation active logical context window of Turn t.
 	L4_CONTEXT_PRESENT AssuranceLevel = 4
 )
+
+// IsValid reports whether the assurance level is a defined tier in [L0_ESTIMATED..L4_CONTEXT_PRESENT].
+func (a AssuranceLevel) IsValid() bool {
+	return a >= L0_ESTIMATED && a <= L4_CONTEXT_PRESENT
+}
 
 // String returns the canonical assurance tier label.
 func (a AssuranceLevel) String() string {
@@ -57,8 +69,9 @@ func (a AssuranceLevel) String() string {
 }
 
 // ConsumerAttestation carries a consumer adapter's delivery report.
-// Only NewInEngineAttestation (which hashes the actual finalAcceptedTokenIDs slice inside the consumer
-// engine runtime) can mint a valid L3_ADMITTED witness; count-only HTTP adapters issue NewL2TimingsAttestation.
+// Only NewSignedInEngineAttestation (which hashes the actual finalAcceptedTokenIDs slice inside the consumer
+// engine runtime and signs with a >= 16-byte HMAC-SHA256 secret shared with receipt.Store) can mint a valid
+// L3_ADMITTED witness; count-only HTTP adapters issue NewL2TimingsAttestation.
 type ConsumerAttestation struct {
 	AdapterID           string         `json:"adapter_id"`
 	RequestID           string         `json:"request_id"`
@@ -74,9 +87,11 @@ type ConsumerAttestation struct {
 	WitnessDigest       string         `json:"witness_digest"`
 }
 
-// NewInEngineAttestation is called strictly by an in-engine verifying consumer runtime that holds the
-// actual final_accepted_token_ids array post-chat-template, post-special-tokens, and post-server-truncation.
-func NewInEngineAttestation(
+// NewSignedInEngineAttestation is called strictly by an in-engine verifying consumer runtime that holds the
+// actual final_accepted_token_ids array post-chat-template, post-special-tokens, and post-server-truncation,
+// signing the witness with the consumer's >= 16-byte HMAC-SHA256 secret key.
+func NewSignedInEngineAttestation(
+	hmacKey []byte,
 	adapterID string,
 	tokenizerID string,
 	requestID string,
@@ -86,7 +101,13 @@ func NewInEngineAttestation(
 	serverTruncated bool,
 	permissionEpoch uint64,
 	contextEpoch uint64,
-) ConsumerAttestation {
+) (ConsumerAttestation, error) {
+	if len(hmacKey) < MinAttestationKeyBytes {
+		return ConsumerAttestation{}, ErrMissingAttestationKey
+	}
+	if adapterID == "" || tokenizerID == "" || requestID == "" || attempt == 0 || acceptedByteLen < 0 {
+		return ConsumerAttestation{}, ErrForgedAttestation
+	}
 	tokDigest := render.ComputeTokenDigest(tokenizerID, finalAcceptedTokenIDs)
 	att := ConsumerAttestation{
 		AdapterID:           adapterID,
@@ -101,8 +122,8 @@ func NewInEngineAttestation(
 		PermissionEpoch:     permissionEpoch,
 		ContextEpoch:        contextEpoch,
 	}
-	att.WitnessDigest = computeAttestationWitness(att)
-	return att
+	att.WitnessDigest = computeHMACAttestationWitness(hmacKey, att)
+	return att, nil
 }
 
 // NewL2TimingsAttestation is issued by standard HTTP adapters (such as stock llama.cpp /completion)
@@ -127,54 +148,84 @@ func NewL2TimingsAttestation(
 		PermissionEpoch:    permissionEpoch,
 		ContextEpoch:       contextEpoch,
 	}
-	att.WitnessDigest = computeAttestationWitness(att)
+	att.WitnessDigest = computeL2StructuralWitness(att)
 	return att
 }
 
-// VerifyWitness validates that the attestation struct was constructed through a genuine adapter constructor
-// and was not forged or mutated in transit.
-func (a ConsumerAttestation) VerifyWitness() error {
-	if a.AdapterID == "" || a.RequestID == "" || a.Attempt == 0 {
+// VerifyWitnessWithKey validates structural bounds and verifies constant-time HMAC-SHA256 authentication
+// using hmacKey whenever Assurance >= L3_ADMITTED.
+func (a ConsumerAttestation) VerifyWitnessWithKey(hmacKey []byte) error {
+	if !a.Assurance.IsValid() {
 		return ErrForgedAttestation
 	}
-	if a.Assurance >= L3_ADMITTED && (a.TokenizerID == "" || a.AcceptedTokenDigest == "") {
+	if a.AdapterID == "" || a.RequestID == "" || a.Attempt == 0 || a.AcceptedTokenCount < 0 || a.AcceptedByteLen < 0 {
 		return ErrForgedAttestation
 	}
-	if computeAttestationWitness(a) != a.WitnessDigest {
+	if a.Assurance >= L3_ADMITTED {
+		if a.TokenizerID == "" || a.AcceptedTokenDigest == "" {
+			return ErrForgedAttestation
+		}
+		if len(hmacKey) < MinAttestationKeyBytes {
+			return ErrMissingAttestationKey
+		}
+		gotMAC, err := hex.DecodeString(a.WitnessDigest)
+		if err != nil {
+			return ErrForgedAttestation
+		}
+		wantHex := computeHMACAttestationWitness(hmacKey, a)
+		wantMAC, _ := hex.DecodeString(wantHex)
+		if !hmac.Equal(gotMAC, wantMAC) {
+			return ErrForgedAttestation
+		}
+		return nil
+	}
+	if computeL2StructuralWitness(a) != a.WitnessDigest {
 		return ErrForgedAttestation
 	}
 	return nil
 }
 
-func computeAttestationWitness(a ConsumerAttestation) string {
-	h := sha256.New()
-	h.Write([]byte("uketori:in-engine-witness:v2.1\x00"))
-	writeStr := func(s string) {
+func encodeAttestationFields(a ConsumerAttestation) []byte {
+	var out []byte
+	appendStr := func(s string) {
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(len(s)))
-		h.Write(b[:])
-		h.Write([]byte(s))
+		out = append(out, b[:]...)
+		out = append(out, s...)
 	}
-	writeU64 := func(v uint64) {
+	appendU64 := func(v uint64) {
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], v)
-		h.Write(b[:])
+		out = append(out, b[:]...)
 	}
-	writeStr(a.AdapterID)
-	writeStr(a.RequestID)
-	writeU64(a.Attempt)
-	writeU64(uint64(a.Assurance))
-	writeStr(a.TokenizerID)
-	writeStr(a.AcceptedTokenDigest)
-	writeU64(uint64(a.AcceptedTokenCount))
-	writeU64(uint64(a.AcceptedByteLen))
+	appendStr(a.AdapterID)
+	appendStr(a.RequestID)
+	appendU64(a.Attempt)
+	appendU64(uint64(a.Assurance))
+	appendStr(a.TokenizerID)
+	appendStr(a.AcceptedTokenDigest)
+	appendU64(uint64(a.AcceptedTokenCount))
+	appendU64(uint64(a.AcceptedByteLen))
 	if a.ServerTruncated {
-		h.Write([]byte{1})
+		out = append(out, 1)
 	} else {
-		h.Write([]byte{0})
+		out = append(out, 0)
 	}
-	writeU64(a.PermissionEpoch)
-	writeU64(a.ContextEpoch)
-	sum := h.Sum(nil)
-	return hex.EncodeToString(sum)
+	appendU64(a.PermissionEpoch)
+	appendU64(a.ContextEpoch)
+	return out
+}
+
+func computeHMACAttestationWitness(hmacKey []byte, a ConsumerAttestation) string {
+	mac := hmac.New(sha256.New, hmacKey)
+	_, _ = mac.Write([]byte("uketori:l3-hmac-witness:v2.1\x00"))
+	_, _ = mac.Write(encodeAttestationFields(a))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func computeL2StructuralWitness(a ConsumerAttestation) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("uketori:l2-timings-witness:v2.1\x00"))
+	_, _ = h.Write(encodeAttestationFields(a))
+	return hex.EncodeToString(h.Sum(nil))
 }

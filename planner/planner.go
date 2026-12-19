@@ -13,6 +13,8 @@ import (
 var (
 	// ErrUnsatisfiablePrecedence indicates mandatory precedence constraints contain a cycle.
 	ErrUnsatisfiablePrecedence = errors.New("planner: cyclic or unsatisfiable precedence constraints")
+	// ErrInvalidPlannerMode indicates an unsupported planner operating mode was requested.
+	ErrInvalidPlannerMode = errors.New("planner: invalid mode (must be \"shadow\" or \"active\")")
 )
 
 // Mode controls whether the planner only logs counterfactual recommendations (ModeShadow)
@@ -90,20 +92,21 @@ func DefaultCostModel() CostModel {
 
 // CandidateEvaluation records cost, quality, LCP, and Dinkelbach metrics for one candidate ordering.
 type CandidateEvaluation struct {
-	StrategyName        string  `json:"strategy_name"`
-	TargetSlotID        int     `json:"target_slot_id"`
-	ValidPrecedence     bool    `json:"valid_precedence"`
-	EdgePlacementOK     bool    `json:"edge_placement_ok"`
-	RejectionReason     string  `json:"rejection_reason,omitempty"`
-	TotalTokens         int     `json:"total_tokens"`
-	LogicalLCPTokens    int     `json:"logical_lcp_tokens"`
-	ReusableBlockTokens int     `json:"reusable_block_tokens"`
-	ExpectedNewTokens   float64 `json:"expected_new_tokens"`
-	EstimatedLatencyMs  float64 `json:"estimated_latency_ms"`
-	EstimatedJoules     float64 `json:"estimated_joules"`
-	ExpectedQuality     float64 `json:"expected_quality"`
-	JoulesPerCorrect    float64 `json:"joules_per_correct"`
-	DinkelbachResidual  float64 `json:"dinkelbach_residual"`
+	StrategyName             string  `json:"strategy_name"`
+	TargetSlotID             int     `json:"target_slot_id"`
+	ValidPrecedence          bool    `json:"valid_precedence"`
+	EdgePlacementOK          bool    `json:"edge_placement_ok"`
+	RejectionReason          string  `json:"rejection_reason,omitempty"`
+	TotalTokens              int     `json:"total_tokens"`
+	LogicalLCPTokens         int     `json:"logical_lcp_tokens"`
+	ReusableBlockTokens      int     `json:"reusable_block_tokens"`
+	ExpectedNewTokens        float64 `json:"expected_new_tokens"`
+	EstimatedLatencyMs       float64 `json:"estimated_latency_ms"`
+	EstimatedJoules          float64 `json:"estimated_joules"`
+	ExpectedQuality          float64 `json:"expected_quality"`
+	JoulesPerCorrect         float64 `json:"joules_per_correct"`
+	JoulesPerCorrectInfinite bool    `json:"joules_per_correct_infinite,omitempty"`
+	DinkelbachResidual       float64 `json:"dinkelbach_residual"`
 }
 
 // PlanRequest specifies retrieval candidates, mandatory precedence rules, render context, and physical KV domain.
@@ -170,9 +173,14 @@ func NewPlanner(tok render.Tokenizer, obs PrefixObserver) *Planner {
 
 // Plan computes the optimal valid candidate order (and respects ModeShadow vs ModeActive).
 func (p *Planner) Plan(ctx context.Context, req PlanRequest) (PlanResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mode := req.Mode
 	if mode == "" {
 		mode = ModeShadow
+	} else if mode != ModeShadow && mode != ModeActive {
+		return PlanResult{}, fmt.Errorf("%w: %q", ErrInvalidPlannerMode, req.Mode)
 	}
 	model := DefaultCostModel()
 	if req.Model != nil {
@@ -220,16 +228,23 @@ func (p *Planner) Plan(ctx context.Context, req PlanRequest) (PlanResult, error)
 	var compatibleSlots []SlotObservation
 	if !obs.StateUnknown {
 		for _, sl := range obs.Slots {
-			if !sl.Stale && sl.UsableProbability > 0 && sl.Key.CompatibleWith(req.Key) {
-				slotCopy := sl
-				if len(slotCopy.CachedTokens) == 0 && slotCopy.DetokenizedPrompt != "" {
-					if tRes, err := p.tokenizer.Tokenize(slotCopy.DetokenizedPrompt); err == nil {
-						slotCopy.CachedTokens = tRes.IDs
-					}
+			if sl.Stale || math.IsNaN(sl.UsableProbability) || sl.UsableProbability <= 0 || sl.UsableProbability > 1 {
+				continue
+			}
+			if math.IsNaN(sl.QueueWaitMs) || math.IsInf(sl.QueueWaitMs, 0) || sl.QueueWaitMs < 0 {
+				continue
+			}
+			if !sl.Key.CompatibleWith(req.Key) {
+				continue
+			}
+			slotCopy := sl
+			if len(slotCopy.CachedTokens) == 0 && slotCopy.NCache > 0 && slotCopy.DetokenizedPrompt != "" {
+				if tRes, err := p.tokenizer.Tokenize(slotCopy.DetokenizedPrompt); err == nil {
+					slotCopy.CachedTokens = tRes.IDs
 				}
-				if len(slotCopy.CachedTokens) > 0 {
-					compatibleSlots = append(compatibleSlots, slotCopy)
-				}
+			}
+			if len(slotCopy.CachedTokens) > 0 && (slotCopy.NCache > 0 || len(sl.CachedTokens) > 0) {
+				compatibleSlots = append(compatibleSlots, slotCopy)
 			}
 		}
 	}
@@ -287,7 +302,7 @@ func (p *Planner) Plan(ctx context.Context, req PlanRequest) (PlanResult, error)
 	if err != nil {
 		return PlanResult{}, err
 	}
-	if baseEval.ExpectedQuality <= 0 {
+	if baseEval.ExpectedQuality <= 0 || baseEval.JoulesPerCorrectInfinite {
 		return PlanResult{
 			Mode:                mode,
 			FallbackToBaseline:  true,
@@ -319,42 +334,53 @@ func (p *Planner) Plan(ctx context.Context, req PlanRequest) (PlanResult, error)
 		evalProposalMap = append(evalProposalMap, i)
 	}
 
-	// Execute genuine iterative Dinkelbach fractional programming loop:
-	//   x* = argmax_{x in Feasible} [ lambda_t * q(x) - E(x) ]
-	//   terminate when F(lambda_t) = lambda_t * q(x*) - E(x*) <= epsilon (1e-9), else lambda_{t+1} = E(x*)/q(x*).
-	const dinkelbachEps = 1e-9
+	// Pick a constraint-satisfying initial solution for Dinkelbach fractional optimization.
+	initialFeasibleIdx := -1
+	for idx, ev := range evals {
+		if ev.RejectionReason == "" && ev.ExpectedQuality > 0 && !ev.JoulesPerCorrectInfinite {
+			initialFeasibleIdx = idx
+			break
+		}
+	}
+
 	const maxDinkelbachIters = 16
 	currIdx := 0
 	currLambda := baseLambda
 	var trace []DinkelbachStep
 
-	for iter := 0; iter < maxDinkelbachIters; iter++ {
-		starIdx := currIdx
-		maxSurplus := currLambda*evals[currIdx].ExpectedQuality - evals[currIdx].EstimatedJoules
+	if initialFeasibleIdx >= 0 {
+		currIdx = initialFeasibleIdx
+		currLambda = evals[currIdx].EstimatedJoules / evals[currIdx].ExpectedQuality
 
-		for idx, ev := range evals {
-			if ev.RejectionReason != "" || ev.ExpectedQuality <= 0 {
-				continue
-			}
-			surplus := currLambda*ev.ExpectedQuality - ev.EstimatedJoules
-			if surplus > maxSurplus+dinkelbachEps {
-				maxSurplus = surplus
-				starIdx = idx
-			}
-		}
+		for iter := 0; iter < maxDinkelbachIters; iter++ {
+			tol := 1e-9 * math.Max(1.0, math.Abs(evals[currIdx].EstimatedJoules))
+			starIdx := currIdx
+			maxSurplus := currLambda*evals[currIdx].ExpectedQuality - evals[currIdx].EstimatedJoules
 
-		converged := maxSurplus <= dinkelbachEps
-		trace = append(trace, DinkelbachStep{
-			Iteration:    iter,
-			Lambda:       currLambda,
-			BestStrategy: evals[starIdx].StrategyName,
-			MaxSurplus:   maxSurplus,
-			Converged:    converged,
-		})
-		currIdx = starIdx
-		currLambda = evals[starIdx].EstimatedJoules / evals[starIdx].ExpectedQuality
-		if converged {
-			break
+			for idx, ev := range evals {
+				if ev.RejectionReason != "" || ev.ExpectedQuality <= 0 || ev.JoulesPerCorrectInfinite {
+					continue
+				}
+				surplus := currLambda*ev.ExpectedQuality - ev.EstimatedJoules
+				if surplus > maxSurplus+tol {
+					maxSurplus = surplus
+					starIdx = idx
+				}
+			}
+
+			converged := starIdx == currIdx || maxSurplus <= tol
+			trace = append(trace, DinkelbachStep{
+				Iteration:    iter,
+				Lambda:       currLambda,
+				BestStrategy: evals[starIdx].StrategyName,
+				MaxSurplus:   maxSurplus,
+				Converged:    converged,
+			})
+			currIdx = starIdx
+			currLambda = evals[starIdx].EstimatedJoules / evals[starIdx].ExpectedQuality
+			if converged {
+				break
+			}
 		}
 	}
 
@@ -362,10 +388,16 @@ func (p *Planner) Plan(ctx context.Context, req PlanRequest) (PlanResult, error)
 	bestIdx := 0
 	bestEval := baseEval
 	bestOrder := baselineOrder
-	if currIdx != 0 {
+	if initialFeasibleIdx >= 0 && currIdx != 0 {
 		cand := evals[currIdx]
-		if (cand.EstimatedJoules*baseEval.ExpectedQuality < baseEval.EstimatedJoules*cand.ExpectedQuality) &&
-			(baseEval.JoulesPerCorrect-cand.JoulesPerCorrect) > model.UncertaintyMarginJPerCorrect {
+		margin := model.UncertaintyMarginJPerCorrect
+		if math.IsNaN(margin) || margin < 0 {
+			margin = 0
+		}
+		if cand.RejectionReason == "" && !cand.JoulesPerCorrectInfinite &&
+			(baseEval.RejectionReason != "" ||
+				((cand.EstimatedJoules*baseEval.ExpectedQuality < baseEval.EstimatedJoules*cand.ExpectedQuality) &&
+					(baseEval.JoulesPerCorrect-cand.JoulesPerCorrect) > margin)) {
 			bestIdx = currIdx
 			bestEval = cand
 			bestOrder = proposals[evalProposalMap[currIdx]].order
@@ -482,35 +514,48 @@ func (p *Planner) evaluateProposal(
 	}
 
 	var rejection string
-	if !validPrec {
+	if math.IsNaN(totalLatencyMs) || math.IsInf(totalLatencyMs, 0) || totalLatencyMs < 0 ||
+		math.IsNaN(totalJoules) || math.IsInf(totalJoules, 0) || totalJoules < 0 ||
+		math.IsNaN(quality) || math.IsInf(quality, 0) {
+		rejection = "non-finite or negative cost model evaluation"
+		totalLatencyMs = 0
+		totalJoules = 0
+		quality = 0
+	} else if !validPrec {
 		rejection = precReason
 	} else if req.EnforceEdgePlacement && !edgeOK {
 		rejection = "critical edge anchor displaced into middle valley (Lost-in-the-Middle guard)"
-	} else if quality < model.MinQualityFloor {
+	} else if math.IsNaN(model.MinQualityFloor) || quality < model.MinQualityFloor {
 		rejection = fmt.Sprintf("expected quality %.4f below floor %.4f", quality, model.MinQualityFloor)
-	} else if model.MaxP95LatencyMs > 0 && totalLatencyMs > model.MaxP95LatencyMs {
+	} else if math.IsNaN(model.MaxP95LatencyMs) || (model.MaxP95LatencyMs > 0 && totalLatencyMs > model.MaxP95LatencyMs) {
 		rejection = fmt.Sprintf("estimated latency %.2fms exceeds P95 SLO %.2fms", totalLatencyMs, model.MaxP95LatencyMs)
 	}
 
-	jPerCorrect := math.Inf(1)
+	jPerCorrect := 0.0
+	jInfinite := true
 	if quality > 0 {
-		jPerCorrect = totalJoules / quality
+		rawJ := totalJoules / quality
+		if !math.IsNaN(rawJ) && !math.IsInf(rawJ, 0) {
+			jPerCorrect = rawJ
+			jInfinite = false
+		}
 	}
 
 	return CandidateEvaluation{
-		StrategyName:        name,
-		TargetSlotID:        slotID,
-		ValidPrecedence:     validPrec,
-		EdgePlacementOK:     edgeOK,
-		RejectionReason:     rejection,
-		TotalTokens:         totalTokens,
-		LogicalLCPTokens:    lcpTokens,
-		ReusableBlockTokens: reusableBlocks,
-		ExpectedNewTokens:   expectedNew,
-		EstimatedLatencyMs:  totalLatencyMs,
-		EstimatedJoules:     totalJoules,
-		ExpectedQuality:     quality,
-		JoulesPerCorrect:    jPerCorrect,
+		StrategyName:             name,
+		TargetSlotID:             slotID,
+		ValidPrecedence:          validPrec,
+		EdgePlacementOK:          edgeOK,
+		RejectionReason:          rejection,
+		TotalTokens:              totalTokens,
+		LogicalLCPTokens:         lcpTokens,
+		ReusableBlockTokens:      reusableBlocks,
+		ExpectedNewTokens:        expectedNew,
+		EstimatedLatencyMs:       totalLatencyMs,
+		EstimatedJoules:          totalJoules,
+		ExpectedQuality:          quality,
+		JoulesPerCorrect:         jPerCorrect,
+		JoulesPerCorrectInfinite: jInfinite,
 	}, nil
 }
 

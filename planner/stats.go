@@ -10,16 +10,22 @@ import (
 //
 //	JCA = (sum_i energies[i]) / (sum_i 1[corrects[i]])
 //
-// Individual E_i / correct_i ratios are never averaged. When zero answers are correct
-// (or inputs are empty/mismatched), ComputeJCA returns +Inf.
+// Individual E_i / correct_i ratios are never averaged. When any energy sample is negative, NaN, or Inf,
+// ComputeJCA returns NaN; when zero answers are correct (or inputs are empty/mismatched), it returns +Inf.
 func ComputeJCA(energies []float64, corrects []bool) float64 {
 	if len(energies) == 0 || len(energies) != len(corrects) {
 		return math.Inf(1)
 	}
-	var sumE float64
+	var sumE, comp float64
 	correctCount := 0
 	for i, e := range energies {
-		sumE += e
+		if math.IsNaN(e) || math.IsInf(e, 0) || e < 0 {
+			return math.NaN()
+		}
+		y := e - comp
+		t := sumE + y
+		comp = (t - sumE) - y
+		sumE = t
 		if corrects[i] {
 			correctCount++
 		}
@@ -42,22 +48,25 @@ type SessionTrial struct {
 
 // PairedBootstrapResult summarizes deterministic session-level paired bootstrap confidence bounds.
 type PairedBootstrapResult struct {
-	Sessions             int     `json:"sessions"`
-	Resamples            int     `json:"resamples"`
-	Seed                 uint64  `json:"seed"`
-	OneSidedConfidence   float64 `json:"one_sided_confidence"`
-	BaselineJCA          float64 `json:"baseline_jca"`
-	CandidateJCA         float64 `json:"candidate_jca"`
-	PointJCARatio        float64 `json:"point_jca_ratio"`
-	JCARatioUpperBound   float64 `json:"jca_ratio_upper_bound"`
-	AccuracyDeltaPoint   float64 `json:"accuracy_delta_point"`
-	AccuracyDeltaLower   float64 `json:"accuracy_delta_lower_bound"`
-	AdoptEnergyPlan      bool    `json:"adopt_energy_plan"`
+	Sessions           int     `json:"sessions"`
+	Resamples          int     `json:"resamples"`
+	Seed               uint64  `json:"seed"`
+	OneSidedConfidence float64 `json:"one_sided_confidence"`
+	BaselineJCA        float64 `json:"baseline_jca"`
+	CandidateJCA       float64 `json:"candidate_jca"`
+	PointJCARatio      float64 `json:"point_jca_ratio"`
+	JCARatioUpperBound float64 `json:"jca_ratio_upper_bound"`
+	AccuracyDeltaPoint float64 `json:"accuracy_delta_point"`
+	AccuracyDeltaLower float64 `json:"accuracy_delta_lower_bound"`
+	AdoptEnergyPlan    bool    `json:"adopt_energy_plan"`
 }
 
 // SessionPairedBootstrap computes deterministic session-stratified paired bootstrap one-sided confidence bounds:
 //   - JCARatioUpperBound: (1 - alpha) upper quantile of JCA_cand / JCA_base (< 1.0 confirms energy improvement)
-//   - AccuracyDeltaLower: alpha lower quantile of Acc_cand - Acc_base (> -maxAccDrop confirms quality non-inferiority)
+//   - AccuracyDeltaLower: alpha lower quantile of Acc_cand - Acc_base (> -maxAccDrop, or >= 0 when maxAccDrop == 0)
+//
+// Requires len(sessions) >= 2 and non-empty equal-length finite non-negative query slices per session;
+// otherwise fails closed with AdoptEnergyPlan = false.
 func SessionPairedBootstrap(
 	sessions []SessionTrial,
 	resamples int,
@@ -68,16 +77,13 @@ func SessionPairedBootstrap(
 	if resamples <= 0 {
 		resamples = 2000
 	}
-	if alpha <= 0 || alpha >= 0.5 {
+	if math.IsNaN(alpha) || math.IsInf(alpha, 0) || alpha <= 0 || alpha >= 0.5 {
 		alpha = 0.05
 	}
-	if maxAllowedAccuracyDrop <= 0 {
-		maxAllowedAccuracyDrop = 0.01
-	}
 
-	n := len(sessions)
-	if n == 0 {
+	failClosed := func(n int) PairedBootstrapResult {
 		return PairedBootstrapResult{
+			Sessions:           n,
 			Resamples:          resamples,
 			Seed:               seed,
 			OneSidedConfidence: 1.0 - alpha,
@@ -85,67 +91,84 @@ func SessionPairedBootstrap(
 			CandidateJCA:       math.Inf(1),
 			PointJCARatio:      math.Inf(1),
 			JCARatioUpperBound: math.Inf(1),
+			AccuracyDeltaLower: math.Inf(-1),
+			AdoptEnergyPlan:    false,
 		}
 	}
 
-	// Pre-aggregate each session's total energy, correct count, and query count.
+	n := len(sessions)
+	if n < 2 || math.IsNaN(maxAllowedAccuracyDrop) || math.IsInf(maxAllowedAccuracyDrop, 0) || maxAllowedAccuracyDrop < 0 {
+		return failClosed(n)
+	}
+
 	type sessAgg struct {
 		baseE, candE float64
 		baseC, candC int
-		baseN, candN int
+		queryCount   int
 	}
 	aggs := make([]sessAgg, n)
-	var totBaseE, totCandE float64
-	var totBaseC, totCandC, totBaseN, totCandN int
+	var totBaseE, totBaseComp, totCandE, totCandComp float64
+	var totBaseC, totCandC, totN int
 
 	for i, s := range sessions {
-		var be, ce float64
-		var bc, cc int
-		for _, e := range s.BaseEnergies {
-			be += e
+		m := len(s.BaseEnergies)
+		if m == 0 || len(s.BaseCorrects) != m || len(s.CandEnergies) != m || len(s.CandCorrects) != m {
+			return failClosed(n)
 		}
-		for _, ok := range s.BaseCorrects {
-			if ok {
+		var be, beComp, ce, ceComp float64
+		var bc, cc int
+		for j := 0; j < m; j++ {
+			eb := s.BaseEnergies[j]
+			ec := s.CandEnergies[j]
+			if math.IsNaN(eb) || math.IsInf(eb, 0) || eb < 0 ||
+				math.IsNaN(ec) || math.IsInf(ec, 0) || ec < 0 {
+				return failClosed(n)
+			}
+			yb := eb - beComp
+			tb := be + yb
+			beComp = (tb - be) - yb
+			be = tb
+
+			yc := ec - ceComp
+			tc := ce + yc
+			ceComp = (tc - ce) - yc
+			ce = tc
+
+			if s.BaseCorrects[j] {
 				bc++
 			}
-		}
-		for _, e := range s.CandEnergies {
-			ce += e
-		}
-		for _, ok := range s.CandCorrects {
-			if ok {
+			if s.CandCorrects[j] {
 				cc++
 			}
 		}
 		aggs[i] = sessAgg{
 			baseE: be, candE: ce,
 			baseC: bc, candC: cc,
-			baseN: len(s.BaseCorrects), candN: len(s.CandCorrects),
+			queryCount: m,
 		}
-		totBaseE += be
-		totCandE += ce
+		yb := be - totBaseComp
+		tb := totBaseE + yb
+		totBaseComp = (tb - totBaseE) - yb
+		totBaseE = tb
+
+		yc := ce - totCandComp
+		tc := totCandE + yc
+		totCandComp = (tc - totCandE) - yc
+		totCandE = tc
+
 		totBaseC += bc
 		totCandC += cc
-		totBaseN += len(s.BaseCorrects)
-		totCandN += len(s.CandCorrects)
+		totN += m
 	}
 
-	baseJCA := math.Inf(1)
-	if totBaseC > 0 {
-		baseJCA = totBaseE / float64(totBaseC)
+	if totBaseC == 0 || totCandC == 0 || totBaseE <= 0 || totN == 0 {
+		return failClosed(n)
 	}
-	candJCA := math.Inf(1)
-	if totCandC > 0 {
-		candJCA = totCandE / float64(totCandC)
-	}
-	pointRatio := math.Inf(1)
-	if !math.IsInf(baseJCA, 0) && baseJCA > 0 && !math.IsInf(candJCA, 0) {
-		pointRatio = candJCA / baseJCA
-	}
-	accDeltaPoint := 0.0
-	if totBaseN > 0 && totCandN > 0 {
-		accDeltaPoint = (float64(totCandC) / float64(totCandN)) - (float64(totBaseC) / float64(totBaseN))
-	}
+
+	baseJCA := totBaseE / float64(totBaseC)
+	candJCA := totCandE / float64(totCandC)
+	pointRatio := candJCA / baseJCA
+	accDeltaPoint := (float64(totCandC) - float64(totBaseC)) / float64(totN)
 
 	ratios := make([]float64, resamples)
 	accDeltas := make([]float64, resamples)
@@ -155,23 +178,29 @@ func SessionPairedBootstrap(
 	}
 
 	for r := 0; r < resamples; r++ {
-		var rBaseE, rCandE float64
-		var rBaseC, rCandC, rBaseN, rCandN int
+		var rBaseE, rBaseComp, rCandE, rCandComp float64
+		var rBaseC, rCandC, rN int
 		for k := 0; k < n; k++ {
 			rng = bootstrapSplitMix64(rng)
 			hi, _ := bits.Mul64(rng, uint64(n))
 			pick := aggs[int(hi)]
-			rBaseE += pick.baseE
-			rCandE += pick.candE
+
+			yb := pick.baseE - rBaseComp
+			tb := rBaseE + yb
+			rBaseComp = (tb - rBaseE) - yb
+			rBaseE = tb
+
+			yc := pick.candE - rCandComp
+			tc := rCandE + yc
+			rCandComp = (tc - rCandE) - yc
+			rCandE = tc
+
 			rBaseC += pick.baseC
 			rCandC += pick.candC
-			rBaseN += pick.baseN
-			rCandN += pick.candN
+			rN += pick.queryCount
 		}
 
-		if rCandC == 0 {
-			ratios[r] = math.Inf(1)
-		} else if rBaseC == 0 || rBaseE <= 0 {
+		if rCandC == 0 || rBaseC == 0 || rBaseE <= 0 || rN == 0 {
 			ratios[r] = math.Inf(1)
 		} else {
 			rCandJ := rCandE / float64(rCandC)
@@ -179,8 +208,17 @@ func SessionPairedBootstrap(
 			ratios[r] = rCandJ / rBaseJ
 		}
 
-		if rBaseN > 0 && rCandN > 0 {
-			accDeltas[r] = (float64(rCandC) / float64(rCandN)) - (float64(rBaseC) / float64(rBaseN))
+		if rN > 0 {
+			accDeltas[r] = (float64(rCandC) - float64(rBaseC)) / float64(rN)
+		} else {
+			accDeltas[r] = math.Inf(-1)
+		}
+	}
+
+	// Scan for NaN BEFORE sort.Float64s (which sorts NaN to index 0, bypassing tail checks!).
+	for i := 0; i < resamples; i++ {
+		if math.IsNaN(ratios[i]) || math.IsNaN(accDeltas[i]) {
+			return failClosed(n)
 		}
 	}
 
@@ -204,8 +242,13 @@ func SessionPairedBootstrap(
 
 	ratioUpper := ratios[upperIdx]
 	accLower := accDeltas[lowerIdx]
-	adopt := !math.IsInf(ratioUpper, 0) && !math.IsNaN(ratioUpper) &&
-		ratioUpper < 1.0 && accLower > -maxAllowedAccuracyDrop
+	accOK := false
+	if maxAllowedAccuracyDrop == 0 {
+		accOK = accLower >= 0
+	} else {
+		accOK = accLower > -maxAllowedAccuracyDrop
+	}
+	adopt := !math.IsInf(ratioUpper, 0) && !math.IsNaN(ratioUpper) && ratioUpper < 1.0 && accOK
 
 	return PairedBootstrapResult{
 		Sessions:           n,

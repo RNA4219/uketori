@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -744,5 +745,147 @@ func TestTransitionFreeIntervalStatsCacheNoBucketCollision(t *testing.T) {
 	}
 	if len(r1045.Hits) != 1 || r1045.Hits[0].FactID != "slot-B" {
 		t.Fatalf("expected slot-B at 10:45, got %+v", r1045.Hits)
+	}
+}
+
+func TestHardenedIndexScopeFilterIsolationTopKAndCodecs(t *testing.T) {
+	dir := t.TempDir()
+	lg, err := factlog.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lg.Close()
+
+	// Populate > 4100 terms in tenant:secret and 1 fact in tenant:public, plus [42, 57) secret valid window.
+	events := make([]factlog.FactEvent, 0, 825)
+	for i := 0; i < 822; i++ {
+		events = append(events, factlog.FactEvent{
+			FactID:    fmt.Sprintf("sec-%d", i),
+			Op:        factlog.OpAssert,
+			Entity:    "vault",
+			Attribute: fmt.Sprintf("sec_attr_%d", i),
+			Value:     fmt.Sprintf("secw_%d_0 secw_%d_1 secw_%d_2 secw_%d_3 secw_%d_4", i, i, i, i, i),
+			Scope:     "tenant:secret",
+			ValidFrom: 42,
+			ValidTo:   57,
+		})
+	}
+	events = append(events,
+		factlog.FactEvent{
+			FactID: "sec-codeword", Op: factlog.OpAssert, Entity: "vault", Attribute: "codeword",
+			Value: "nightfall_secret_omega", Scope: "tenant:secret", ValidFrom: 42, ValidTo: 57,
+		},
+		factlog.FactEvent{
+			FactID: "pub-1", Op: factlog.OpAssert, Entity: "portal", Attribute: "welcome",
+			Value: "public_hello_banner", Scope: "tenant:public", ValidFrom: 0, ValidTo: 1000,
+		},
+	)
+	if _, err := lg.Ingest(factlog.IngestRequest{Events: events}); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(lg)
+	if _, err := eng.FreezeSegment(); err != nil {
+		t.Fatalf("FreezeSegment: %v", err)
+	}
+
+	// 1. TopK <= 0 rejected; TopK = math.MaxInt32 succeeds cleanly without panicking or over-allocating.
+	for _, badK := range []int{0, -1, -100} {
+		if _, err := eng.Search(SearchRequest{
+			Query: "public_hello_banner",
+			AsOf:  factlog.AsOfQuery{ValidAt: 10, LatestKnown: true, Scopes: []string{"tenant:public"}},
+			TopK:  badK,
+		}); !errors.Is(err, ErrInvalidTopK) {
+			t.Fatalf("expected ErrInvalidTopK for topK=%d, got %v", badK, err)
+		}
+	}
+	hugeResp, err := eng.Search(SearchRequest{
+		Query: "public_hello_banner",
+		AsOf:  factlog.AsOfQuery{ValidAt: 10, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:  math.MaxInt32,
+	})
+	if err != nil || len(hugeResp.Hits) != 1 {
+		t.Fatalf("huge TopK failed: err=%v hits=%d", err, len(hugeResp.Hits))
+	}
+
+	// 2. Zero cross-scope BinaryFuse8 vocabulary oracle leakage and zero timestamp digest leakage.
+	rSecretProbe, err := eng.Search(SearchRequest{
+		Query: "nightfall_secret_omega",
+		AsOf:  factlog.AsOfQuery{ValidAt: 50, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAbsentProbe, err := eng.Search(SearchRequest{
+		Query: "totally_nonexistent_token_999",
+		AsOf:  factlog.AsOfQuery{ValidAt: 50, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rSecretProbe.Diagnostics.FilterPositives != rAbsentProbe.Diagnostics.FilterPositives ||
+		rSecretProbe.Diagnostics.FilterNegatives != rAbsentProbe.Diagnostics.FilterNegatives {
+		t.Fatalf("cross-scope filter oracle leak: secret=%+v vs absent=%+v", rSecretProbe.Diagnostics, rAbsentProbe.Diagnostics)
+	}
+
+	d10, _ := eng.Search(SearchRequest{
+		Query: "public_hello_banner",
+		AsOf:  factlog.AsOfQuery{ValidAt: 10, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:  5,
+	})
+	d42, _ := eng.Search(SearchRequest{
+		Query: "public_hello_banner",
+		AsOf:  factlog.AsOfQuery{ValidAt: 42, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:  5,
+	})
+	d57, _ := eng.Search(SearchRequest{
+		Query: "public_hello_banner",
+		AsOf:  factlog.AsOfQuery{ValidAt: 57, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:  5,
+	})
+	if d10.Diagnostics.ScopedStatsDigest != d42.Diagnostics.ScopedStatsDigest ||
+		d42.Diagnostics.ScopedStatsDigest != d57.Diagnostics.ScopedStatsDigest {
+		t.Fatalf("cross-scope valid-time boundary leaked into scoped_stats_digest: %s / %s / %s",
+			d10.Diagnostics.ScopedStatsDigest, d42.Diagnostics.ScopedStatsDigest, d57.Diagnostics.ScopedStatsDigest)
+	}
+
+	// 3. BinaryFuse8 SegmentLengthMask integrity check + 12,500-key transition convergence + 64-bit docIDs.
+	midKeys := make([]string, 12500)
+	for i := range midKeys {
+		midKeys[i] = fmt.Sprintf("transition_vocab_%05d", i)
+	}
+	bf12k, err := BuildBinaryFuse8(midKeys)
+	if err != nil || bf12k.FallbackAllTrue {
+		t.Fatalf("expected 12.5k BinaryFuse8 build convergence, err=%v fallback=%v", err, bf12k.FallbackAllTrue)
+	}
+	bf12k.SegmentLengthMask = 0
+	if err := bf12k.Verify(); !errors.Is(err, ErrFilterCorrupt) {
+		t.Fatalf("expected ErrFilterCorrupt when SegmentLengthMask tampered, got %v", err)
+	}
+
+	bigDocIDs := []uint64{5, uint64(math.MaxUint32) + 42}
+	pc64, err := BuildPostingContainer(bigDocIDs, uint64(math.MaxUint32)+100, nil, "t")
+	if err != nil {
+		t.Fatalf("BuildPostingContainer 64-bit: %v", err)
+	}
+	if pc64.Codec() != CodecEliasFano {
+		t.Fatalf("expected CodecEliasFano for >32-bit universe, got %s", pc64.Codec())
+	}
+	if got, ok := pc64.NextGEQ(uint64(math.MaxUint32) + 10); !ok || got != uint64(math.MaxUint32)+42 {
+		t.Fatalf("64-bit NextGEQ truncated: got=%d ok=%v", got, ok)
+	}
+
+	// 4. Invalid negative BM25F K1 rejected.
+	badCfg := DefaultBM25FConfig()
+	badCfg.K1 = -0.5
+	if _, err := eng.Search(SearchRequest{
+		Query:  "public_hello_banner",
+		AsOf:   factlog.AsOfQuery{ValidAt: 10, LatestKnown: true, Scopes: []string{"tenant:public"}},
+		TopK:   5,
+		Config: &badCfg,
+	}); !errors.Is(err, ErrInvalidBM25FConfig) {
+		t.Fatalf("expected ErrInvalidBM25FConfig, got %v", err)
 	}
 }

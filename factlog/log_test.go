@@ -481,7 +481,7 @@ func TestCrossScopeMandatoryExceptionPolicies(t *testing.T) {
 		t.Fatalf("expected approved public summary to be visible, got err=%v revs=%d", err, len(approvedSnap.ResolvedRevisions()))
 	}
 
-	// 2. Strict policy: CrossScopeRejectIngest rejects unapproved cross-scope mandatory exception at ingest.
+	// 2.Strict policy: CrossScopeRejectIngest rejects unapproved cross-scope mandatory exception at ingest.
 	dirReject := t.TempDir()
 	lgRej, err := Open(dirReject, Config{CrossScopePolicy: CrossScopeRejectIngest})
 	if err != nil {
@@ -504,5 +504,141 @@ func TestCrossScopeMandatoryExceptionPolicies(t *testing.T) {
 	})
 	if !errors.Is(err, ErrCrossScopeDependency) {
 		t.Fatalf("expected ErrCrossScopeDependency under CrossScopeRejectIngest, got %v", err)
+	}
+}
+
+func TestHardenedWALPurgeSlotIsolationAndScopedIntervals(t *testing.T) {
+	// 1. Mid-log length corruption > fileSize must NEVER truncate committed transactions.
+	dir := t.TempDir()
+	lg, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := lg.Ingest(IngestRequest{
+			ClientEventID: "ev-" + string(rune('a'+i)),
+			Events: []FactEvent{{
+				FactID: "f1", Op: OpAssert, Entity: "svc", Attribute: "mode",
+				Value: "active", Scope: "prod", ValidFrom: 0, ValidTo: 100,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := lg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawWAL, err := os.ReadFile(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirOverflowMid := t.TempDir()
+	corruptMidLen := append([]byte(nil), rawWAL...)
+	// Overwrite txn 1 BEGIN payloadLen to exceed fileSize while staying <= MaxFramePayloadBytes.
+	binary.LittleEndian.PutUint32(corruptMidLen[len(walMagicHeader)+9:len(walMagicHeader)+13], uint32(len(rawWAL)+5000))
+	if err := os.WriteFile(filepath.Join(dirOverflowMid, "wal.log"), corruptMidLen, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := Open(dirOverflowMid); !errors.Is(err, ErrCorruptWAL) {
+		if bad != nil {
+			_ = bad.Close()
+		}
+		t.Fatalf("expected ErrCorruptWAL on mid-log pLen > fileSize, got %v", err)
+	}
+
+	// Corrupt final byte inside committed END frame -> must fail closed with ErrCorruptWAL.
+	dirCorruptEnd := t.TempDir()
+	corruptEnd := append([]byte(nil), rawWAL...)
+	corruptEnd[len(corruptEnd)-3] ^= 0xFF
+	if err := os.WriteFile(filepath.Join(dirCorruptEnd, "wal.log"), corruptEnd, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := Open(dirCorruptEnd); !errors.Is(err, ErrCorruptWAL) {
+		if bad != nil {
+			_ = bad.Close()
+		}
+		t.Fatalf("expected ErrCorruptWAL on corrupted committed END frame, got %v", err)
+	}
+
+	// 2. Case-insensitive duplicate JSON keys and malformed byte_span array lengths rejected.
+	var ev FactEvent
+	if err := DecodeStrictJSON([]byte(`{"fact_id":"a","FACT_ID":"b","entity":"e","attribute":"k","value":"v","scope":"s","valid_from":0,"valid_to":10}`), &ev); !errors.Is(err, ErrDuplicateJSONKey) {
+		t.Fatalf("expected case-insensitive ErrDuplicateJSONKey, got %v", err)
+	}
+	if err := DecodeStrictJSON([]byte(`{"fact_id":"a","entity":"e","attribute":"k","value":"v","scope":"s","byte_span":[1],"valid_from":0,"valid_to":10}`), &ev); !errors.Is(err, ErrInvalidJSON) {
+		t.Fatalf("expected ErrInvalidJSON on 1-element byte_span, got %v", err)
+	}
+	if err := DecodeStrictJSON([]byte(`{"fact_id":"a","entity":"e","attribute":"k","value":"v","scope":"s","byte_span":[1,2,3],"valid_from":0,"valid_to":10}`), &ev); !errors.Is(err, ErrInvalidJSON) {
+		t.Fatalf("expected ErrInvalidJSON on 3-element byte_span, got %v", err)
+	}
+
+	// 3. CanonicalFactDigest binds DependsOnRevs and MandatoryExceptionOfFact.
+	baseEv := FactEvent{FactID: "f1", Op: OpAssert, Entity: "e", Attribute: "a", Value: "v", Polarity: PolarityAffirmative}
+	withDep := baseEv
+	withDep.DependsOnRevs = []string{"rev-dep-1"}
+	withExc := baseEv
+	withExc.MandatoryExceptionOfFact = "base-rule-1"
+	d0 := ComputeCanonicalFactDigest(baseEv)
+	d1 := ComputeCanonicalFactDigest(withDep)
+	d2 := ComputeCanonicalFactDigest(withExc)
+	if d0 == d1 || d0 == d2 || d1 == d2 {
+		t.Fatalf("expected distinct CanonicalFactDigest across dependency/exception links: %s / %s / %s", d0, d1, d2)
+	}
+
+	// 4. PurgeFact redacts the purged fact_id without poisoning the slot for future distinct fact_id writes,
+	// and TransitionFreeValidIntervalForScopes prevents cross-tenant valid-time boundary leakage.
+	dirPurge := t.TempDir()
+	lp, err := Open(dirPurge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp.Close()
+
+	if _, err := lp.Ingest(IngestRequest{Events: []FactEvent{{
+		FactID: "bad-claim-1", Op: OpAssert, Entity: "policy", Attribute: "sla",
+		Value: "old-redacted", Scope: "public", ValidFrom: 0, ValidTo: 100,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lp.PurgeFact("bad-claim-1", "public", "legal-redaction", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !lp.IsFactPurged("public", "bad-claim-1") || lp.IsFactPurged("public", "fresh-claim-2") {
+		t.Fatalf("unexpected IsFactPurged state")
+	}
+	if _, err := lp.Ingest(IngestRequest{Events: []FactEvent{{
+		FactID: "fresh-claim-2", Op: OpAssert, Entity: "policy", Attribute: "sla",
+		Value: "new-valid", Scope: "public", ValidFrom: 0, ValidTo: 100,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	curSnap, err := lp.AsOf(AsOfQuery{ValidAt: 50, LatestKnown: true, Scopes: []string{"public"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sl, ok := curSnap.Get("policy", "sla", "public"); !ok || sl.Status != StatusResolved || sl.Winner == nil || sl.Winner.FactID != "fresh-claim-2" {
+		t.Fatalf("expected fresh-claim-2 to resolve cleanly on slot after purging bad-claim-1, got %+v", sl)
+	}
+	histSnap, err := lp.AsOf(AsOfQuery{ValidAt: 50, KnownSeq: 1, Scopes: []string{"public"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sl, ok := histSnap.Get("policy", "sla", "public"); !ok || sl.Status != StatusRedacted || sl.Winner != nil {
+		t.Fatalf("expected historical s=1 query for bad-claim-1 to remain StatusRedacted, got %+v", sl)
+	}
+
+	loBefore, hiBefore := lp.TransitionFreeValidIntervalForScopes(50, lp.CurrentSeq(), []string{"public"})
+	if _, err := lp.Ingest(IngestRequest{Events: []FactEvent{{
+		FactID: "secret-1", Op: OpAssert, Entity: "vault", Attribute: "window",
+		Value: "classified", Scope: "tenant:secret", ValidFrom: 42, ValidTo: 57,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	loAfter, hiAfter := lp.TransitionFreeValidIntervalForScopes(50, lp.CurrentSeq(), []string{"public"})
+	if loBefore != loAfter || hiBefore != hiAfter || loAfter != 0 || hiAfter != 100 {
+		t.Fatalf("foreign tenant valid-time boundaries leaked into public interval: before=[%d,%d) after=[%d,%d)", loBefore, hiBefore, loAfter, hiAfter)
 	}
 }

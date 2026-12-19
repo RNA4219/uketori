@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"unicode/utf8"
 )
@@ -88,6 +89,11 @@ type idempotencyEntry struct {
 type purgeRecord struct {
 	Seq    uint64
 	Reason string
+}
+
+type scopedFactKey struct {
+	Scope  string
+	FactID string
 }
 
 // Config controls Log opening and cross-scope mandatory exception governance.
@@ -175,25 +181,24 @@ func (s Snapshot) ResolvedRevisions() []*FactRevision {
 
 // Log is a single-writer, multi-reader durable bi-temporal fact ledger backed by a hash-chained WAL.
 type Log struct {
-	mu            sync.RWMutex
-	dir           string
-	absDir        string
+	mu               sync.RWMutex
+	dir              string
+	absDir           string
 	readOnly         bool
 	crossScopePolicy CrossScopePolicy
 	closed           bool
-	wal           *walEngine
-	allRevs       []*FactRevision
-	revByDigest   map[string]*FactRevision
-	latestSlotRev map[SlotKey]string
-	knownSlots    map[SlotKey]map[string]struct{} // SlotKey -> set of Source names
-	slicesByAuth  map[authoritySlotKey][]bitemporalSlice
-	scopeEpochs   map[string]uint64
-	epochHistory  map[string][]epochPoint
-	purgedFacts   map[string]purgeRecord // scope + "\x00" + factID -> purgeRecord
-	purgedSlots   map[SlotKey]purgeRecord
-	factIDToSlots map[string][]SlotKey
-	idempotency   map[string]idempotencyEntry
-	purgeGen      uint64
+	releaseFileLock  func()
+	wal              *walEngine
+	allRevs          []*FactRevision
+	revByDigest      map[string]*FactRevision
+	latestSlotRev    map[SlotKey]string
+	knownSlots       map[SlotKey]map[string]struct{} // SlotKey -> set of Source names
+	slicesByAuth     map[authoritySlotKey][]bitemporalSlice
+	scopeEpochs      map[string]uint64
+	epochHistory     map[string][]epochPoint
+	purgedFacts      map[scopedFactKey]purgeRecord
+	idempotency      map[string]idempotencyEntry
+	purgeGen         uint64
 }
 
 type epochPoint struct {
@@ -216,6 +221,7 @@ func Open(dir string, cfg ...Config) (*Log, error) {
 	if c.CrossScopePolicy == "" {
 		c.CrossScopePolicy = CrossScopeWithholdBase
 	}
+	var releaseLock func()
 	if !c.ReadOnly {
 		if err := os.MkdirAll(absDir, 0o755); err != nil {
 			return nil, err
@@ -227,12 +233,23 @@ func Open(dir string, cfg ...Config) (*Log, error) {
 		}
 		activeWriters[absDir] = struct{}{}
 		activeWritersMu.Unlock()
+
+		lockPath := filepath.Join(absDir, "wal.write.lock")
+		rel, lockErr := AcquireExclusiveLockFile(lockPath, DefaultLockTimeout)
+		if lockErr != nil {
+			releaseWriter(absDir)
+			return nil, lockErr
+		}
+		releaseLock = rel
 	}
 
 	walPath := filepath.Join(absDir, "wal.log")
 	walEng, txs, err := openWAL(walPath, c.ReadOnly)
 	if err != nil {
 		if !c.ReadOnly {
+			if releaseLock != nil {
+				releaseLock()
+			}
 			releaseWriter(absDir)
 		}
 		return nil, err
@@ -243,17 +260,16 @@ func Open(dir string, cfg ...Config) (*Log, error) {
 		absDir:           absDir,
 		readOnly:         c.ReadOnly,
 		crossScopePolicy: c.CrossScopePolicy,
+		releaseFileLock:  releaseLock,
 		wal:              walEng,
-		revByDigest:   make(map[string]*FactRevision),
-		latestSlotRev: make(map[SlotKey]string),
-		knownSlots:    make(map[SlotKey]map[string]struct{}),
-		slicesByAuth:  make(map[authoritySlotKey][]bitemporalSlice),
-		scopeEpochs:   make(map[string]uint64),
-		epochHistory:  make(map[string][]epochPoint),
-		purgedFacts:   make(map[string]purgeRecord),
-		purgedSlots:   make(map[SlotKey]purgeRecord),
-		factIDToSlots: make(map[string][]SlotKey),
-		idempotency:   make(map[string]idempotencyEntry),
+		revByDigest:      make(map[string]*FactRevision),
+		latestSlotRev:    make(map[SlotKey]string),
+		knownSlots:       make(map[SlotKey]map[string]struct{}),
+		slicesByAuth:     make(map[authoritySlotKey][]bitemporalSlice),
+		scopeEpochs:      make(map[string]uint64),
+		epochHistory:     make(map[string][]epochPoint),
+		purgedFacts:      make(map[scopedFactKey]purgeRecord),
+		idempotency:      make(map[string]idempotencyEntry),
 	}
 
 	for _, tx := range txs {
@@ -278,6 +294,10 @@ func (l *Log) Close() error {
 	l.closed = true
 	err := l.wal.close()
 	if !l.readOnly {
+		if l.releaseFileLock != nil {
+			l.releaseFileLock()
+			l.releaseFileLock = nil
+		}
 		releaseWriter(l.absDir)
 	}
 	return err
@@ -356,6 +376,25 @@ func (l *Log) ScopeEpoch(scope string) uint64 {
 	return l.scopeEpochLocked(scope)
 }
 
+// AllScopeEpochs returns a copy of all known scopes and their active permission epochs.
+func (l *Log) AllScopeEpochs() map[string]uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make(map[string]uint64, len(l.scopeEpochs)+len(l.knownSlots))
+	for sc, ep := range l.scopeEpochs {
+		if ep < 1 {
+			ep = 1
+		}
+		out[sc] = ep
+	}
+	for sk := range l.knownSlots {
+		if _, ok := out[sk.Scope]; !ok {
+			out[sk.Scope] = l.scopeEpochLocked(sk.Scope)
+		}
+	}
+	return out
+}
+
 func (l *Log) scopeEpochLocked(scope string) uint64 {
 	if ep, ok := l.scopeEpochs[scope]; ok && ep >= 1 {
 		return ep
@@ -380,10 +419,18 @@ func (l *Log) scopeEpochAsOfLocked(scope string, knownSeq uint64) uint64 {
 func (l *Log) Verify() error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	if l.wal == nil {
-		return nil
+	if l.closed || l.wal == nil {
+		return errors.New("factlog: log is closed")
 	}
 	return l.wal.verifyAll()
+}
+
+// IsFactPurged reports whether (scope, factID) has been legally purged/redacted.
+func (l *Log) IsFactPurged(scope, factID string) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	_, ok := l.purgedFacts[scopedFactKey{Scope: scope, FactID: factID}]
+	return ok
 }
 
 // AllCommittedRevisions returns a snapshot slice of all committed fact revisions in commit order.
@@ -410,8 +457,11 @@ func (l *Log) RotateScopeEpoch(scope, clientEventID string) (newEpoch uint64, se
 	if l.closed || l.readOnly {
 		return 0, 0, errors.New("factlog: log is closed or read-only")
 	}
-	if scope == "" || !utf8.ValidString(scope) {
+	if scope == "" || !utf8.ValidString(scope) || strings.ContainsRune(scope, '\x00') {
 		return 0, 0, fmt.Errorf("%w: invalid scope", ErrInvalidEvent)
+	}
+	if !utf8.ValidString(clientEventID) {
+		return 0, 0, ErrInvalidUTF8
 	}
 	nextEpoch := l.scopeEpochLocked(scope) + 1
 	var enc canonicalEncoder
@@ -450,8 +500,11 @@ func (l *Log) PurgeFact(factID, scope, reason, clientEventID string) (uint64, er
 	if l.closed || l.readOnly {
 		return 0, errors.New("factlog: log is closed or read-only")
 	}
-	if factID == "" || scope == "" {
-		return 0, fmt.Errorf("%w: fact_id and scope required for purge", ErrInvalidEvent)
+	if factID == "" || scope == "" || strings.ContainsRune(factID, '\x00') || strings.ContainsRune(scope, '\x00') {
+		return 0, fmt.Errorf("%w: valid fact_id and scope required for purge", ErrInvalidEvent)
+	}
+	if !utf8.ValidString(factID) || !utf8.ValidString(scope) || !utf8.ValidString(reason) || !utf8.ValidString(clientEventID) {
+		return 0, ErrInvalidUTF8
 	}
 	var enc canonicalEncoder
 	enc.writeDomain("uketori:purge:v1")
@@ -613,6 +666,17 @@ func (l *Log) normalizeAndValidateEventLocked(ev FactEvent) (FactEvent, error) {
 			return FactEvent{}, ErrInvalidUTF8
 		}
 	}
+	for _, dep := range ev.DependsOnRevs {
+		if !utf8.ValidString(dep) || strings.ContainsRune(dep, '\x00') {
+			return FactEvent{}, ErrInvalidUTF8
+		}
+	}
+	if ev.ExpectedPreviousRev != nil && !utf8.ValidString(*ev.ExpectedPreviousRev) {
+		return FactEvent{}, ErrInvalidUTF8
+	}
+	if strings.ContainsRune(ev.FactID, '\x00') || strings.ContainsRune(ev.Scope, '\x00') || strings.ContainsRune(ev.MandatoryExceptionOfFact, '\x00') {
+		return FactEvent{}, fmt.Errorf("%w: identifier fields cannot contain NUL byte", ErrInvalidEvent)
+	}
 	if ev.Op == "" {
 		ev.Op = OpAssert
 	}
@@ -659,12 +723,6 @@ func (l *Log) applyCommittedTxLocked(tx committedTx) CommitResult {
 			}
 			l.knownSlots[slot][rev.Source] = struct{}{}
 
-			pKey := rev.Scope + "\x00" + rev.FactID
-			l.factIDToSlots[pKey] = appendUniqueSlot(l.factIDToSlots[pKey], slot)
-			if pr, purged := l.purgedFacts[pKey]; purged {
-				l.purgedSlots[slot] = pr
-			}
-
 			if rev.PermissionEpoch > l.scopeEpochs[rev.Scope] {
 				l.scopeEpochs[rev.Scope] = rev.PermissionEpoch
 			}
@@ -682,12 +740,8 @@ func (l *Log) applyCommittedTxLocked(tx committedTx) CommitResult {
 			})
 
 		case walRecordPurge:
-			pKey := rec.Scope + "\x00" + rec.FactID
-			pr := purgeRecord{Seq: tx.Seq, Reason: rec.Reason}
-			l.purgedFacts[pKey] = pr
-			for _, sl := range l.factIDToSlots[pKey] {
-				l.purgedSlots[sl] = pr
-			}
+			pKey := scopedFactKey{Scope: rec.Scope, FactID: rec.FactID}
+			l.purgedFacts[pKey] = purgeRecord{Seq: tx.Seq, Reason: rec.Reason}
 			l.purgeGen++
 		}
 	}
@@ -780,6 +834,10 @@ func (l *Log) AsOf(q AsOfQuery) (Snapshot, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
+	if l.closed {
+		return Snapshot{}, errors.New("factlog: log is closed")
+	}
+
 	curSeq := uint64(0)
 	if l.wal != nil {
 		curSeq = l.wal.lastSeq
@@ -849,23 +907,10 @@ func (l *Log) AsOf(q AsOfQuery) (Snapshot, error) {
 	})
 
 	for _, sk := range slotKeys {
-		// Legal deletion / purge overrides historical snapshot reads.
-		if _, purged := l.purgedSlots[sk]; purged {
-			idx := len(snap.Slots)
-			snap.Slots = append(snap.Slots, SlotResolution{
-				Entity:    sk.Entity,
-				Attribute: sk.Attribute,
-				Scope:     sk.Scope,
-				Status:    StatusRedacted,
-			})
-			snap.byKey[sk] = idx
-			continue
-		}
-
 		activeEpoch := l.scopeEpochLocked(sk.Scope)
 		sources := l.knownSlots[sk]
 		var activeRevs []*FactRevision
-		redacted := false
+		sawPurgedActive := false
 
 		for src := range sources {
 			ak := authoritySlotKey{
@@ -878,39 +923,34 @@ func (l *Log) AsOf(q AsOfQuery) (Snapshot, error) {
 				if q.ValidAt >= sl.ValidFrom && q.ValidAt < sl.ValidTo &&
 					knownSeq >= sl.SysFrom && knownSeq < sl.SysTo {
 					if sl.Rev != nil && sl.Rev.Op == OpAssert {
-						if _, factPurged := l.purgedFacts[sk.Scope+"\x00"+sl.Rev.FactID]; factPurged {
-							redacted = true
+						if _, factPurged := l.purgedFacts[scopedFactKey{Scope: sk.Scope, FactID: sl.Rev.FactID}]; factPurged {
+							sawPurgedActive = true
 							break
 						}
 						if q.RequireCurrentEpoch && sl.Rev.PermissionEpoch < activeEpoch {
-							continue
+							break
 						}
 						if l.shouldWithholdCrossScopeLocked(sl.Rev, scopeSet, requiredExceptionScopes) {
-							continue
+							break
 						}
 						activeRevs = append(activeRevs, sl.Rev)
 					}
 					break
 				}
 			}
-			if redacted {
-				break
-			}
-		}
-
-		if redacted {
-			idx := len(snap.Slots)
-			snap.Slots = append(snap.Slots, SlotResolution{
-				Entity:    sk.Entity,
-				Attribute: sk.Attribute,
-				Scope:     sk.Scope,
-				Status:    StatusRedacted,
-			})
-			snap.byKey[sk] = idx
-			continue
 		}
 
 		if len(activeRevs) == 0 {
+			if sawPurgedActive {
+				idx := len(snap.Slots)
+				snap.Slots = append(snap.Slots, SlotResolution{
+					Entity:    sk.Entity,
+					Attribute: sk.Attribute,
+					Scope:     sk.Scope,
+					Status:    StatusRedacted,
+				})
+				snap.byKey[sk] = idx
+			}
 			continue
 		}
 
@@ -979,11 +1019,21 @@ func resolveMultiAuthority(sk SlotKey, revs []*FactRevision) SlotResolution {
 }
 
 func sameCanonicalClaim(a, b *FactRevision) bool {
-	return a.Value == b.Value &&
-		a.CanonicalDecimal == b.CanonicalDecimal &&
-		a.Unit == b.Unit &&
-		a.Polarity == b.Polarity &&
-		a.Exception == b.Exception
+	if a.Value != b.Value ||
+		a.CanonicalDecimal != b.CanonicalDecimal ||
+		a.Unit != b.Unit ||
+		a.Polarity != b.Polarity ||
+		a.Exception != b.Exception ||
+		a.MandatoryExceptionOfFact != b.MandatoryExceptionOfFact ||
+		len(a.DependsOnRevs) != len(b.DependsOnRevs) {
+		return false
+	}
+	for i := range a.DependsOnRevs {
+		if a.DependsOnRevs[i] != b.DependsOnRevs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Log) checkCrossScopeIngestLocked(batch []FactEvent) error {
@@ -1026,7 +1076,9 @@ func (l *Log) activeExceptionScopesAtLocked(validAt int64, knownSeq uint64) map[
 			if validAt >= sl.ValidFrom && validAt < sl.ValidTo &&
 				knownSeq >= sl.SysFrom && knownSeq < sl.SysTo {
 				if sl.Rev != nil && sl.Rev.Op == OpAssert && sl.Rev.MandatoryExceptionOfFact != "" {
-					out[sl.Rev.MandatoryExceptionOfFact] = append(out[sl.Rev.MandatoryExceptionOfFact], sl.Rev.Scope)
+					if _, purged := l.purgedFacts[scopedFactKey{Scope: sl.Rev.Scope, FactID: sl.Rev.FactID}]; !purged {
+						out[sl.Rev.MandatoryExceptionOfFact] = append(out[sl.Rev.MandatoryExceptionOfFact], sl.Rev.Scope)
+					}
 				}
 				break
 			}
@@ -1056,17 +1108,69 @@ func (l *Log) shouldWithholdCrossScopeLocked(rev *FactRevision, callerScopes map
 
 // TransitionFreeValidInterval returns the exact half-open interval [lo, hi) containing validAt
 // within which ZERO valid-time [v0, v1) slice transitions occur at knownSeq across the log.
-// This enables exact transition-free SnapshotStatsCache reuse without arbitrary clock buckets.
 func (l *Log) TransitionFreeValidInterval(validAt int64, knownSeq uint64) (lo, hi int64) {
+	return l.transitionFreeValidIntervalInternal(validAt, knownSeq, nil, false)
+}
+
+// TransitionFreeValidIntervalForScopes returns the exact half-open interval [lo, hi) containing validAt
+// within which ZERO valid-time [v0, v1) visibility transitions occur at knownSeq for the caller's
+// authorized scopes (preventing cross-tenant valid-time boundary leakage into scoped cache digests).
+func (l *Log) TransitionFreeValidIntervalForScopes(validAt int64, knownSeq uint64, scopes []string) (lo, hi int64) {
+	return l.transitionFreeValidIntervalInternal(validAt, knownSeq, scopes, true)
+}
+
+func (l *Log) transitionFreeValidIntervalInternal(validAt int64, knownSeq uint64, scopes []string, restrictScopes bool) (lo, hi int64) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	lo = math.MinInt64
 	hi = math.MaxInt64
-	for _, slices := range l.slicesByAuth {
+	if restrictScopes && len(scopes) == 0 {
+		return lo, hi
+	}
+
+	var scopeSet map[string]struct{}
+	var baseFactIDsInScope map[string]struct{}
+	if restrictScopes {
+		scopeSet = make(map[string]struct{}, len(scopes))
+		for _, sc := range scopes {
+			if sc != "" {
+				scopeSet[sc] = struct{}{}
+			}
+		}
+		if len(scopeSet) == 0 {
+			return lo, hi
+		}
+		baseFactIDsInScope = make(map[string]struct{})
+		for _, r := range l.allRevs {
+			if _, ok := scopeSet[r.Scope]; ok {
+				if _, purged := l.purgedFacts[scopedFactKey{Scope: r.Scope, FactID: r.FactID}]; !purged {
+					baseFactIDsInScope[r.FactID] = struct{}{}
+				}
+			}
+		}
+	}
+
+	for ak, slices := range l.slicesByAuth {
+		_, inCallerScope := scopeSet[ak.Scope]
 		for _, sl := range slices {
 			if knownSeq < sl.SysFrom || knownSeq >= sl.SysTo {
 				continue
+			}
+			if sl.Rev != nil {
+				if _, purged := l.purgedFacts[scopedFactKey{Scope: sl.Rev.Scope, FactID: sl.Rev.FactID}]; purged {
+					continue
+				}
+			}
+			if restrictScopes && !inCallerScope {
+				// Only an active mandatory cross-scope exception targeting a base fact in caller's scope
+				// can affect visibility in caller's scope; unrelated foreign-tenant timestamps must never leak.
+				if sl.Rev == nil || sl.Rev.Op != OpAssert || sl.Rev.MandatoryExceptionOfFact == "" {
+					continue
+				}
+				if _, affectsCallerBase := baseFactIDsInScope[sl.Rev.MandatoryExceptionOfFact]; !affectsCallerBase {
+					continue
+				}
 			}
 			for _, pt := range [2]int64{sl.ValidFrom, sl.ValidTo} {
 				if pt <= validAt && pt > lo {

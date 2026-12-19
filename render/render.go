@@ -88,21 +88,24 @@ func (b BudgetSpec) Label() string {
 // AtomicFactGroup binds a claim value inseparably to its polarity, unit, exception, and provenance span.
 // Truncation operates strictly at whole-group boundaries; qualifiers are NEVER stripped while retaining value.
 type AtomicFactGroup struct {
-	FactID        string   `json:"fact_id"`
-	RevDigest     string   `json:"rev_digest"`
-	Entity        string   `json:"entity"`
-	Attribute     string   `json:"attribute"`
-	Value         string   `json:"value"`
-	Unit          string   `json:"unit"`
-	Polarity      string   `json:"polarity"`
-	Exception     string   `json:"exception"`
-	ProvenanceURI string   `json:"provenance_uri"`
-	ProvenanceRev string   `json:"provenance_rev"`
-	ByteSpan      [2]int64 `json:"byte_span"`
-	Mandatory     bool     `json:"mandatory,omitempty"`
+	FactID                   string   `json:"fact_id"`
+	RevDigest                string   `json:"rev_digest"`
+	Entity                   string   `json:"entity"`
+	Attribute                string   `json:"attribute"`
+	Value                    string   `json:"value"`
+	Unit                     string   `json:"unit"`
+	Polarity                 string   `json:"polarity"`
+	Exception                string   `json:"exception"`
+	ProvenanceURI            string   `json:"provenance_uri"`
+	ProvenanceRev            string   `json:"provenance_rev"`
+	ByteSpan                 [2]int64 `json:"byte_span"`
+	DependsOnRevs            []string `json:"depends_on_revs,omitempty"`
+	MandatoryExceptionOfFact string   `json:"mandatory_exception_of_fact,omitempty"`
+	Mandatory                bool     `json:"mandatory,omitempty"`
 }
 
-// GroupFromRevision converts a committed factlog.FactRevision into an AtomicFactGroup.
+// GroupFromRevision converts a committed factlog.FactRevision into an AtomicFactGroup,
+// preserving dependency and mandatory-exception links for budgeted closure selection.
 func GroupFromRevision(rev *factlog.FactRevision, mandatory bool) AtomicFactGroup {
 	if rev == nil {
 		return AtomicFactGroup{}
@@ -111,19 +114,25 @@ func GroupFromRevision(rev *factlog.FactRevision, mandatory bool) AtomicFactGrou
 	if pol == "" {
 		pol = factlog.PolarityAffirmative
 	}
+	var deps []string
+	if len(rev.DependsOnRevs) > 0 {
+		deps = append([]string(nil), rev.DependsOnRevs...)
+	}
 	return AtomicFactGroup{
-		FactID:        rev.FactID,
-		RevDigest:     rev.ScopedBundleDigest,
-		Entity:        rev.Entity,
-		Attribute:     rev.Attribute,
-		Value:         rev.Value,
-		Unit:          rev.Unit,
-		Polarity:      pol,
-		Exception:     rev.Exception,
-		ProvenanceURI: rev.ProvenanceURI,
-		ProvenanceRev: rev.ProvenanceRev,
-		ByteSpan:      rev.ByteSpan,
-		Mandatory:     mandatory,
+		FactID:                   rev.FactID,
+		RevDigest:                rev.ScopedBundleDigest,
+		Entity:                   rev.Entity,
+		Attribute:                rev.Attribute,
+		Value:                    rev.Value,
+		Unit:                     rev.Unit,
+		Polarity:                 pol,
+		Exception:                rev.Exception,
+		ProvenanceURI:            rev.ProvenanceURI,
+		ProvenanceRev:            rev.ProvenanceRev,
+		ByteSpan:                 rev.ByteSpan,
+		DependsOnRevs:            deps,
+		MandatoryExceptionOfFact: rev.MandatoryExceptionOfFact,
+		Mandatory:                mandatory,
 	}
 }
 
@@ -132,9 +141,15 @@ func (g *AtomicFactGroup) Validate() error {
 	fields := []string{
 		g.FactID, g.RevDigest, g.Entity, g.Attribute, g.Value,
 		g.Unit, g.Polarity, g.Exception, g.ProvenanceURI, g.ProvenanceRev,
+		g.MandatoryExceptionOfFact,
 	}
 	for _, s := range fields {
 		if !utf8.ValidString(s) {
+			return ErrInvalidRenderUTF8
+		}
+	}
+	for _, d := range g.DependsOnRevs {
+		if !utf8.ValidString(d) {
 			return ErrInvalidRenderUTF8
 		}
 	}
@@ -192,6 +207,7 @@ type RenderResult struct {
 	TotalTokens         int                   `json:"total_tokens"`
 	AddedEvidenceTokens int                   `json:"added_evidence_tokens"`
 	NoticeIncluded      bool                  `json:"notice_included"`
+	ConflictingSlots    int                   `json:"conflicting_slots,omitempty"`
 	Tokenization        Tokenization          `json:"tokenization"`
 	Capabilities        TokenizerCapabilities `json:"capabilities"`
 	AdmittedGroups      []AtomicFactGroup     `json:"admitted_groups"`
@@ -219,8 +235,18 @@ func (r *Renderer) Render(req RenderRequest) (RenderResult, error) {
 		!utf8.ValidString(req.Template) || !utf8.ValidString(req.Notice) {
 		return RenderResult{}, ErrInvalidRenderUTF8
 	}
-	if !req.Budget.Unlimited && req.Budget.MaxAddedTokens < 0 {
+	if (!req.Budget.Unlimited && req.Budget.MaxAddedTokens < 0) || req.Budget.MaxTotalContext < 0 {
 		return RenderResult{}, ErrInsufficientBudget
+	}
+
+	var candidateFormats []FormatKind
+	switch req.Format {
+	case "", FormatAdaptive:
+		candidateFormats = []FormatKind{FormatProse, FormatFactDSL, FormatTSV}
+	case FormatProse, FormatFactDSL, FormatTSV:
+		candidateFormats = []FormatKind{req.Format}
+	default:
+		return RenderResult{}, fmt.Errorf("render: unsupported format %q", req.Format)
 	}
 
 	groups := make([]AtomicFactGroup, len(req.Groups))
@@ -249,9 +275,10 @@ func (r *Renderer) Render(req RenderRequest) (RenderResult, error) {
 		return RenderResult{}, err
 	}
 
-	// Budget 0 rule: fail-closed if mandatory groups exist; otherwise emit 0 added evidence tokens.
+	// Budget 0 rule: fail-closed if mandatory groups exist (or AlwaysIncludeNotice requires notice tokens);
+	// otherwise emit 0 added evidence tokens.
 	if !req.Budget.Unlimited && req.Budget.MaxAddedTokens == 0 {
-		if mandatoryCount > 0 {
+		if mandatoryCount > 0 || (req.AlwaysIncludeNotice && req.Notice != "") {
 			return RenderResult{}, ErrInsufficientBudget
 		}
 		if req.Budget.MaxTotalContext > 0 && baseTok.Count() > req.Budget.MaxTotalContext {
@@ -260,6 +287,10 @@ func (r *Renderer) Render(req RenderRequest) (RenderResult, error) {
 		chosen := req.Format
 		if chosen == "" || chosen == FormatAdaptive {
 			chosen = FormatProse
+		}
+		var dropped []AtomicFactGroup
+		if len(groups) > 0 {
+			dropped = append([]AtomicFactGroup(nil), groups...)
 		}
 		return RenderResult{
 			ChosenFormat:        chosen,
@@ -271,17 +302,8 @@ func (r *Renderer) Render(req RenderRequest) (RenderResult, error) {
 			NoticeIncluded:      false,
 			Tokenization:        baseTok,
 			Capabilities:        caps,
+			DroppedGroups:       dropped,
 		}, nil
-	}
-
-	var candidateFormats []FormatKind
-	switch req.Format {
-	case "", FormatAdaptive:
-		candidateFormats = []FormatKind{FormatProse, FormatFactDSL, FormatTSV}
-	case FormatProse, FormatFactDSL, FormatTSV:
-		candidateFormats = []FormatKind{req.Format}
-	default:
-		return RenderResult{}, fmt.Errorf("render: unsupported format %q", req.Format)
 	}
 
 	var best *RenderResult
@@ -371,12 +393,26 @@ func (r *Renderer) evaluateFormat(
 
 		fitsAdded := req.Budget.Unlimited || added <= req.Budget.MaxAddedTokens
 		fitsTotal := req.Budget.MaxTotalContext <= 0 || fullTok.Count() <= req.Budget.MaxTotalContext
+		if (!fitsAdded || !fitsTotal) && len(admitted) == 0 && includeNotice && !req.AlwaysIncludeNotice {
+			// Preserve budget monotonicity when 0 mandatory groups exist and notice alone exceeds a tiny budget > 0.
+			fullPrompt, rawSpans, noticeUsed = assemblePrompt(req, nl, fmtKind, nil, false)
+			fullTok, err = tok.Tokenize(fullPrompt)
+			if err != nil {
+				return RenderResult{}, err
+			}
+			added = fullTok.Count() - baseTok.Count()
+			if added < 0 {
+				added = 0
+			}
+			fitsAdded = req.Budget.Unlimited || added <= req.Budget.MaxAddedTokens
+			fitsTotal = req.Budget.MaxTotalContext <= 0 || fullTok.Count() <= req.Budget.MaxTotalContext
+		}
 		if !fitsAdded || !fitsTotal {
 			continue
 		}
 
 		// Map exact byte intervals to token intervals and verify atomic completeness on every admitted group.
-		groupSpans, err := bindAndVerifyGroupSpans(fullPrompt, admitted, rawSpans, fullTok)
+		groupSpans, err := bindAndVerifyGroupSpans(fmtKind, fullPrompt, admitted, rawSpans, fullTok)
 		if err != nil {
 			return RenderResult{}, err
 		}
@@ -616,6 +652,7 @@ func renderEvidenceBlock(fmtKind FormatKind, groups []AtomicFactGroup, nl string
 }
 
 func bindAndVerifyGroupSpans(
+	fmtKind FormatKind,
 	fullPrompt string,
 	admitted []AtomicFactGroup,
 	rawSpans [][2]int,
@@ -624,6 +661,13 @@ func bindAndVerifyGroupSpans(
 	if len(admitted) != len(rawSpans) {
 		return nil, ErrAtomicConstraintBroken
 	}
+	if len(admitted) == 0 {
+		return nil, nil
+	}
+	if tok.ByteSpans != nil && len(tok.ByteSpans) != len(tok.IDs) {
+		return nil, fmt.Errorf("%w: tokenizer ByteSpans/IDs length mismatch (%d != %d)", ErrAtomicConstraintBroken, len(tok.ByteSpans), len(tok.IDs))
+	}
+
 	out := make([]GroupSpan, len(admitted))
 	for i, g := range admitted {
 		bs, be := rawSpans[i][0], rawSpans[i][1]
@@ -631,25 +675,48 @@ func bindAndVerifyGroupSpans(
 			return nil, ErrAtomicConstraintBroken
 		}
 		slice := fullPrompt[bs:be]
-		if !verifyAtomicSliceContainsQualifiers(slice, g) {
+		if !verifyAtomicSliceContainsQualifiers(fmtKind, slice, g) {
 			return nil, fmt.Errorf("%w: fact_id=%s rev=%s", ErrAtomicConstraintBroken, g.FactID, g.RevDigest)
 		}
 
-		tStart := -1
-		tEnd := -1
-		for tIdx, tsp := range tok.ByteSpans {
-			// Overlap check (also handles zero-width special tokens inside [bs, be)).
-			overlaps := (tsp[1] > bs && tsp[0] < be) || (tsp[0] == tsp[1] && tsp[0] >= bs && tsp[0] < be)
-			if overlaps {
-				if tStart < 0 {
-					tStart = tIdx
+		tStart := 0
+		tEnd := len(tok.IDs)
+		if tok.ByteSpans != nil {
+			tStart = -1
+			tEnd = -1
+			covLo := -1
+			covHi := -1
+			for tIdx, tsp := range tok.ByteSpans {
+				// Any token overlapping >= 1 byte of [bs, be) (or an interior zero-width special token) belongs to token_span.
+				posOverlap := tsp[1] > tsp[0] && tsp[1] > bs && tsp[0] < be
+				zeroInterior := tsp[0] == tsp[1] && tsp[0] > bs && tsp[0] < be
+				if posOverlap || zeroInterior {
+					if tStart < 0 {
+						tStart = tIdx
+					}
+					tEnd = tIdx + 1
+					if posOverlap {
+						segLo := max(bs, tsp[0])
+						segHi := min(be, tsp[1])
+						if covLo < 0 {
+							covLo = segLo
+							covHi = segHi
+						} else if segLo <= covHi {
+							if segHi > covHi {
+								covHi = segHi
+							}
+						}
+					}
 				}
-				tEnd = tIdx + 1
 			}
+			if tStart < 0 || tEnd <= tStart || covLo != bs || covHi != be {
+				return nil, fmt.Errorf("%w: incomplete token byte-span coverage [%d,%d) vs [%d,%d) for fact_id=%s",
+					ErrAtomicConstraintBroken, covLo, covHi, bs, be, g.FactID)
+			}
+		} else if len(tok.IDs) == 0 {
+			return nil, fmt.Errorf("%w: empty token stream for non-empty admitted group fact_id=%s", ErrAtomicConstraintBroken, g.FactID)
 		}
-		if tStart < 0 || tEnd <= tStart {
-			return nil, fmt.Errorf("%w: empty token span for fact_id=%s", ErrAtomicConstraintBroken, g.FactID)
-		}
+
 		out[i] = GroupSpan{
 			FactID:              g.FactID,
 			RevDigest:           g.RevDigest,
@@ -663,25 +730,35 @@ func bindAndVerifyGroupSpans(
 	return out, nil
 }
 
-func verifyAtomicSliceContainsQualifiers(renderedSlice string, g AtomicFactGroup) bool {
+func verifyAtomicSliceContainsQualifiers(fmtKind FormatKind, renderedSlice string, g AtomicFactGroup) bool {
+	esc := escapeTSV
+	switch fmtKind {
+	case FormatProse:
+		esc = escapeInline
+	case FormatFactDSL:
+		esc = escapeDSL
+	case FormatTSV:
+		esc = escapeTSV
+	}
 	spanTag := strconv.FormatInt(g.ByteSpan[0], 10) + ":" + strconv.FormatInt(g.ByteSpan[1], 10)
 	checks := []string{
-		escapeTSV(g.FactID),
-		escapeTSV(g.RevDigest),
-		escapeTSV(g.Polarity),
-		escapeTSV(g.Value),
-		escapeTSV(g.Unit),
-		escapeTSV(g.Exception),
-		escapeTSV(g.ProvenanceURI),
-		escapeTSV(g.ProvenanceRev),
+		esc(g.FactID),
+		esc(g.RevDigest),
+		esc(g.Entity),
+		esc(g.Attribute),
+		esc(g.Polarity),
+		esc(g.Value),
+		esc(g.Unit),
+		esc(g.Exception),
+		esc(g.ProvenanceURI),
+		esc(g.ProvenanceRev),
 		spanTag,
 	}
 	for _, want := range checks {
 		if want == "" {
 			continue
 		}
-		// Check either TSV/inline form or DSL-escaped form.
-		if !strings.Contains(renderedSlice, want) && !strings.Contains(renderedSlice, escapeDSL(want)) {
+		if !strings.Contains(renderedSlice, want) {
 			return false
 		}
 	}

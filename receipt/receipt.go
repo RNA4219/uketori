@@ -31,10 +31,14 @@ var (
 	ErrTokenDigestMismatch = errors.New("receipt: consumer accepted_token_digest or token count mismatch")
 	// ErrEpochMismatch indicates permission_epoch or context_epoch changed or mismatched FinalManifest.
 	ErrEpochMismatch = errors.New("receipt: permission or context epoch mismatch or revoked")
-	// ErrConflictingAck indicates a duplicate admission ACK contradicted an already admitted receipt.
+	// ErrPurgedFact indicates a receipt references a legally purged/redacted fact and cannot be dispatched or admitted.
+	ErrPurgedFact = errors.New("receipt: manifest references a legally purged/redacted fact")
+	// ErrConflictingAck indicates a duplicate admission ACK contradicted an already recorded receipt state.
 	ErrConflictingAck = errors.New("receipt: conflicting duplicate admission ACK")
 	// ErrCorruptReceiptJournal indicates a CRC32 or JSON framing failure in receipts.jsonl.
 	ErrCorruptReceiptJournal = errors.New("receipt: corrupt receipt journal (fail-closed)")
+	// ErrReadOnlyStore indicates a write transition was attempted on a read-only receipt store.
+	ErrReadOnlyStore = errors.New("receipt: store opened in read-only mode")
 )
 
 // State enumerates the Two-Phase Delivery receipt states.
@@ -136,6 +140,7 @@ type DeliveryReceipt struct {
 	Manifest           FinalManifest  `json:"manifest"`
 	State              State          `json:"state"`
 	Assurance          AssuranceLevel `json:"assurance"`
+	AssuranceName      string         `json:"assurance_name,omitempty"`
 	AdapterID          string         `json:"adapter_id,omitempty"`
 	AdmittedFacts      []AdmittedFact `json:"admitted_facts"`
 	DuplicateAckCount  int            `json:"duplicate_ack_count,omitempty"`
@@ -156,8 +161,9 @@ type PrepareRequest struct {
 	Rendered        render.RenderResult
 }
 
-// AdmissionAck represents the downstream consumer's final input acceptance confirmation.
-// For strict L3_ADMITTED assurance, prefer RecordAdmissionWithAttestation using an in-engine ConsumerAttestation.
+// AdmissionAck represents a downstream delivery notification.
+// Reaching StateAdmitted (L3_ADMITTED) strictly requires an HMAC-authenticated in-engine ConsumerAttestation
+// over an exact L1 manifest; unattested ACKs (ConsumerVerified=false) cap out at StateUnverifiedSent (L2).
 type AdmissionAck struct {
 	RequestID           string               `json:"request_id"`
 	Attempt             uint64               `json:"attempt"`
@@ -175,31 +181,44 @@ type receiptKey struct {
 	Attempt   uint64
 }
 
+type purgedFactRef struct {
+	Scope  string
+	FactID string
+}
+
 type journalEntry struct {
-	Kind         string           `json:"kind"` // "receipt" | "scope_epoch" | "context_epoch"
+	Kind         string           `json:"kind"` // "receipt" | "scope_epoch" | "context_epoch" | "fact_purge"
 	Receipt      *DeliveryReceipt `json:"receipt,omitempty"`
 	Scope        string           `json:"scope,omitempty"`
 	Epoch        uint64           `json:"epoch,omitempty"`
 	ContextEpoch uint64           `json:"context_epoch,omitempty"`
+	FactID       string           `json:"fact_id,omitempty"`
 	CRC32        uint32           `json:"crc32"`
 }
 
 // Store manages Two-Phase Delivery receipts in memory or backed by an append-only CRC32 journal.
 type Store struct {
-	mu                sync.RWMutex
-	journalPath       string
-	file              *os.File
-	didTruncateTail   bool
-	liveEpochSource   func(scope string) uint64
-	receipts          map[receiptKey]*DeliveryReceipt
-	highestByReq      map[string]uint64
-	scopeEpochs       map[string]uint64
-	contextEpoch      uint64
+	mu               sync.RWMutex
+	journalPath      string
+	file             *os.File
+	readOnly         bool
+	closed           bool
+	releaseFileLock  func()
+	didTruncateTail  bool
+	attestationKey   []byte
+	liveEpochSource  func(scope string) uint64
+	livePurgeChecker func(scope, factID string) bool
+	purgedFacts      map[purgedFactRef]struct{}
+	receipts         map[receiptKey]*DeliveryReceipt
+	highestByReq     map[string]uint64
+	scopeEpochs      map[string]uint64
+	contextEpoch     uint64
 }
 
 // NewMemoryStore creates an in-memory Two-Phase Delivery receipt store.
 func NewMemoryStore() *Store {
 	return &Store{
+		purgedFacts:  make(map[purgedFactRef]struct{}),
 		receipts:     make(map[receiptKey]*DeliveryReceipt),
 		highestByReq: make(map[string]uint64),
 		scopeEpochs:  make(map[string]uint64),
@@ -207,26 +226,69 @@ func NewMemoryStore() *Store {
 	}
 }
 
-// OpenStore opens or recovers a durable receipt store backed by <dir>/receipts.jsonl.
-// Crash recovery truncates ONLY an incomplete torn trailing line (missing final newline at EOF)
-// and fails closed (ErrCorruptReceiptJournal) on any mid-journal checksum or JSON corruption.
+// OpenStore opens or recovers a writable durable receipt store backed by <dir>/receipts.jsonl
+// under an exclusive cross-process lockfile. Crash recovery truncates ONLY an incomplete torn trailing
+// line (missing final newline at EOF) and fails closed (ErrCorruptReceiptJournal) on mid-journal corruption.
 func OpenStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
 		return nil, err
 	}
-	jPath := filepath.Join(dir, "receipts.jsonl")
+	absDir = filepath.Clean(absDir)
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	lockPath := filepath.Join(absDir, "receipts.write.lock")
+	releaseLock, err := factlog.AcquireExclusiveLockFile(lockPath, factlog.DefaultLockTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	jPath := filepath.Join(absDir, "receipts.jsonl")
 	s := NewMemoryStore()
 	s.journalPath = jPath
+	s.releaseFileLock = releaseLock
 
 	if err := s.replayJournal(true); err != nil {
+		releaseLock()
 		return nil, err
 	}
 	f, err := os.OpenFile(jPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		releaseLock()
 		return nil, err
 	}
 	s.file = f
 	return s, nil
+}
+
+// OpenStoreReadOnly opens <dir>/receipts.jsonl strictly read-only without acquiring a writer lock
+// and without truncating torn trailing lines (any torn or corrupt line fails closed with ErrCorruptReceiptJournal).
+func OpenStoreReadOnly(dir string) (*Store, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	jPath := filepath.Join(filepath.Clean(absDir), "receipts.jsonl")
+	s := NewMemoryStore()
+	s.journalPath = jPath
+	s.readOnly = true
+	if err := s.replayJournal(false); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// SetAttestationKey configures the >= 16-byte HMAC-SHA256 consumer secret key required to verify L3_ADMITTED attestations.
+func (s *Store) SetAttestationKey(hmacKey []byte) error {
+	if len(hmacKey) < MinAttestationKeyBytes {
+		return ErrMissingAttestationKey
+	}
+	s.mu.Lock()
+	s.attestationKey = append([]byte(nil), hmacKey...)
+	s.mu.Unlock()
+	return nil
 }
 
 // BindPermissionEpochSource attaches a live authoritative scope-epoch oracle (e.g., factlog.Log.ScopeEpoch)
@@ -237,6 +299,14 @@ func (s *Store) BindPermissionEpochSource(fn func(scope string) uint64) {
 	s.mu.Unlock()
 }
 
+// BindFactPurgeChecker attaches a live authoritative legal-redaction oracle (e.g., factlog.Log.IsFactPurged)
+// so receipts referencing a purged fact are blocked before dispatch, admission, or duplicate ACK replay.
+func (s *Store) BindFactPurgeChecker(fn func(scope, factID string) bool) {
+	s.mu.Lock()
+	s.livePurgeChecker = fn
+	s.mu.Unlock()
+}
+
 // DidTruncateIncompleteTail reports whether receipt journal crash recovery truncated a torn trailing line.
 func (s *Store) DidTruncateIncompleteTail() bool {
 	s.mu.RLock()
@@ -244,15 +314,23 @@ func (s *Store) DidTruncateIncompleteTail() bool {
 	return s.didTruncateTail
 }
 
-// Close closes the underlying journal file handle if disk-backed.
+// Close closes the underlying journal file handle and releases any exclusive writer lockfile.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file == nil {
+	if s.closed {
 		return nil
 	}
-	err := s.file.Close()
-	s.file = nil
+	s.closed = true
+	var err error
+	if s.file != nil {
+		err = s.file.Close()
+		s.file = nil
+	}
+	if s.releaseFileLock != nil {
+		s.releaseFileLock()
+		s.releaseFileLock = nil
+	}
 	return err
 }
 
@@ -311,8 +389,7 @@ func (s *Store) replayJournal(allowTornTail bool) error {
 			}
 		}
 
-		if decodeErr != nil || !crcOK {
-			// Only an incomplete unterminated final line at EOF may be truncated during crash recovery.
+		if decodeErr != nil || !crcOK || !isValidJournalEntry(entry) {
 			if allowTornTail && !hasNewline && nextOffset == len(data) {
 				if err := os.Truncate(s.journalPath, int64(offset)); err != nil {
 					return err
@@ -327,6 +404,30 @@ func (s *Store) replayJournal(allowTornTail bool) error {
 		offset = nextOffset
 	}
 	return nil
+}
+
+func isValidJournalEntry(entry journalEntry) bool {
+	switch entry.Kind {
+	case "receipt":
+		if entry.Receipt == nil {
+			return false
+		}
+		if !entry.Receipt.Assurance.IsValid() {
+			return false
+		}
+		if entry.Receipt.Manifest.ComputeDigest() != entry.Receipt.Manifest.ManifestDigest {
+			return false
+		}
+		return true
+	case "scope_epoch":
+		return entry.Scope != "" && entry.Epoch >= 1
+	case "context_epoch":
+		return entry.ContextEpoch >= 1
+	case "fact_purge":
+		return entry.Scope != "" && entry.FactID != ""
+	default:
+		return false
+	}
 }
 
 func (s *Store) applyJournalEntryLocked(entry journalEntry) {
@@ -351,10 +452,15 @@ func (s *Store) applyJournalEntryLocked(entry journalEntry) {
 		s.revokeScopeEpochLocked(entry.Scope, entry.Epoch)
 	case "context_epoch":
 		s.advanceContextEpochLocked(entry.ContextEpoch)
+	case "fact_purge":
+		s.invalidatePurgedFactLocked(entry.Scope, entry.FactID)
 	}
 }
 
 func (s *Store) persistEntryLocked(entry journalEntry) error {
+	if s.readOnly {
+		return ErrReadOnlyStore
+	}
 	if s.file == nil {
 		return nil
 	}
@@ -374,6 +480,16 @@ func (s *Store) persistEntryLocked(entry journalEntry) error {
 		return err
 	}
 	return s.file.Sync()
+}
+
+func (s *Store) invalidateAndPersistLocked(rec *DeliveryReceipt, reason string, cause error) (*DeliveryReceipt, error) {
+	rec.State = StateInvalidated
+	rec.AdmittedFacts = nil
+	rec.InvalidationReason = reason
+	if pErr := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); pErr != nil {
+		return cloneReceipt(rec), errors.Join(cause, pErr)
+	}
+	return cloneReceipt(rec), cause
 }
 
 func computeEntryCRC(entry journalEntry) (uint32, error) {
@@ -410,6 +526,25 @@ func (s *Store) effectiveScopeEpochLocked(scope string) uint64 {
 	return ep
 }
 
+func (s *Store) isFactPurgedLocked(scope, factID string) bool {
+	if _, ok := s.purgedFacts[purgedFactRef{Scope: scope, FactID: factID}]; ok {
+		return true
+	}
+	if s.livePurgeChecker != nil && s.livePurgeChecker(scope, factID) {
+		return true
+	}
+	return false
+}
+
+func (s *Store) hasPurgedManifestFactLocked(m FinalManifest) (string, bool) {
+	for _, sp := range m.GroupSpans {
+		if s.isFactPurgedLocked(m.Scope, sp.FactID) {
+			return sp.FactID, true
+		}
+	}
+	return "", false
+}
+
 // ContextEpoch returns the current active context/session epoch (minimum 1).
 func (s *Store) ContextEpoch() uint64 {
 	s.mu.RLock()
@@ -425,6 +560,9 @@ func (s *Store) Prepare(req PrepareRequest) (*DeliveryReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.readOnly {
+		return nil, ErrReadOnlyStore
+	}
 	if req.RequestID == "" || req.Attempt == 0 || req.Scope == "" {
 		return nil, errors.New("receipt: request_id, attempt >= 1, and scope are required")
 	}
@@ -455,6 +593,12 @@ func (s *Store) Prepare(req PrepareRequest) (*DeliveryReceipt, error) {
 	}
 	if ctxEpoch > s.contextEpoch {
 		s.contextEpoch = ctxEpoch
+	}
+
+	for _, sp := range req.Rendered.GroupSpans {
+		if s.isFactPurgedLocked(req.Scope, sp.FactID) {
+			return nil, fmt.Errorf("%w: cannot prepare purged fact %s in scope %s", ErrPurgedFact, sp.FactID, req.Scope)
+		}
 	}
 
 	pSum := sha256.Sum256([]byte(req.Rendered.FinalPrompt))
@@ -501,7 +645,7 @@ func (s *Store) Prepare(req PrepareRequest) (*DeliveryReceipt, error) {
 	for prevAtt := uint64(1); prevAtt < req.Attempt; prevAtt++ {
 		prevKey := receiptKey{RequestID: req.RequestID, Attempt: prevAtt}
 		if prevRec, ok := s.receipts[prevKey]; ok {
-			if prevRec.State == StatePrepared || prevRec.State == StateDispatched {
+			if prevRec.State == StatePrepared || prevRec.State == StateDispatched || prevRec.State == StateUnverifiedSent {
 				prevRec.State = StateInvalidated
 				prevRec.AdmittedFacts = nil
 				prevRec.InvalidationReason = fmt.Sprintf("superseded by attempt %d", req.Attempt)
@@ -552,21 +696,21 @@ func (s *Store) VerifyOutgoingPayload(requestID string, attempt uint64, actualPr
 	}
 
 	if mutated {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
-		rec.InvalidationReason = "post-prepare payload mutation or truncation"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return ErrManifestMutated
+		_, err := s.invalidateAndPersistLocked(rec, "post-prepare payload mutation or truncation", ErrManifestMutated)
+		return err
 	}
 	return nil
 }
 
-// MarkDispatched performs a live pre-dispatch permission/context epoch re-check (Property 6) and records
-// network transmission. Backends without verifiable in-engine digest attestation advance to UNVERIFIED_SENT (L2).
+// MarkDispatched performs live pre-dispatch permission/context epoch and purge re-checks (Property 6)
+// and records network transmission.
 func (s *Store) MarkDispatched(requestID string, attempt uint64, verifiableConsumer bool) (*DeliveryReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.readOnly {
+		return nil, ErrReadOnlyStore
+	}
 	rec, ok := s.receipts[receiptKey{RequestID: requestID, Attempt: attempt}]
 	if !ok {
 		return nil, ErrReceiptNotFound
@@ -575,14 +719,13 @@ func (s *Store) MarkDispatched(requestID string, attempt uint64, verifiableConsu
 		return cloneReceipt(rec), ErrReceiptInvalidated
 	}
 
-	// Pre-dispatch live permission & context epoch re-check (Formal Property 6).
+	// Pre-dispatch live permission, context epoch, and legal-redaction re-check (Formal Property 6).
 	activePerm := s.effectiveScopeEpochLocked(rec.Manifest.Scope)
 	if rec.Manifest.PermissionEpoch != activePerm || rec.Manifest.ContextEpoch != s.contextEpoch {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
-		rec.InvalidationReason = "permission or context epoch revoked prior to dispatch"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return cloneReceipt(rec), ErrEpochMismatch
+		return s.invalidateAndPersistLocked(rec, "permission or context epoch revoked prior to dispatch", ErrEpochMismatch)
+	}
+	if purgedID, purged := s.hasPurgedManifestFactLocked(rec.Manifest); purged {
+		return s.invalidateAndPersistLocked(rec, fmt.Sprintf("fact %s legally purged prior to dispatch", purgedID), ErrPurgedFact)
 	}
 
 	if rec.State == StateAdmitted {
@@ -604,19 +747,31 @@ func (s *Store) MarkDispatched(requestID string, attempt uint64, verifiableConsu
 	return cloneReceipt(rec), nil
 }
 
-// RecordAdmissionWithAttestation verifies a typed ConsumerAttestation witness and enforces the v2.1 P0 rule:
-//   - Stock HTTP adapters reporting L2_TIMINGS_OBSERVED (equal token count without in-engine token-sequence digest)
-//     NEVER enter ADMITTED; they cap out at UNVERIFIED_SENT with 0 facts marked admitted (or INVALIDATED if truncated).
-//   - Only a valid L3_ADMITTED in-engine attestation whose post-template, post-special-token, post-truncation
-//     token-sequence SHA-256 and token count match FinalManifest advances to ADMITTED!
+// RecordAdmissionWithAttestation verifies a typed ConsumerAttestation using the Store's configured
+// attestation HMAC key (required for L3_ADMITTED).
 func (s *Store) RecordAdmissionWithAttestation(att ConsumerAttestation) (*DeliveryReceipt, error) {
-	if err := att.VerifyWitness(); err != nil {
+	s.mu.RLock()
+	key := append([]byte(nil), s.attestationKey...)
+	s.mu.RUnlock()
+	return s.RecordAdmissionWithKey(att, key)
+}
+
+// RecordAdmissionWithKey verifies a typed ConsumerAttestation against hmacKey and enforces:
+//   - L2_TIMINGS_OBSERVED (equal token count without in-engine token-sequence digest) caps out at UNVERIFIED_SENT (0 admitted facts).
+//   - L3_ADMITTED requires: (1) valid >= 16-byte HMAC-SHA256 witness, (2) Manifest.TokenizerExact == true (L0_ESTIMATED
+//     manifests can NEVER promote to L3_ADMITTED!), (3) unrevoked live epochs & unpurged facts, and (4) exact
+//     post-template, post-special-token, post-truncation token-sequence SHA-256 + token count match!
+func (s *Store) RecordAdmissionWithKey(att ConsumerAttestation, hmacKey []byte) (*DeliveryReceipt, error) {
+	if err := att.VerifyWitnessWithKey(hmacKey); err != nil {
 		return nil, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.readOnly {
+		return nil, ErrReadOnlyStore
+	}
 	rk := receiptKey{RequestID: att.RequestID, Attempt: att.Attempt}
 	rec, ok := s.receipts[rk]
 	if !ok {
@@ -628,13 +783,21 @@ func (s *Store) RecordAdmissionWithAttestation(att ConsumerAttestation) (*Delive
 
 	m := rec.Manifest
 
-	// Idempotent duplicate L3 attestation check BEFORE mutation (Formal Property 3).
+	// Live permission, context epoch, and legal-redaction check BEFORE duplicate ACK replay!
+	activePermEpoch := s.effectiveScopeEpochLocked(m.Scope)
+	if att.PermissionEpoch != m.PermissionEpoch || m.PermissionEpoch != activePermEpoch ||
+		att.ContextEpoch != m.ContextEpoch || m.ContextEpoch != s.contextEpoch {
+		return s.invalidateAndPersistLocked(rec, "epoch mismatch or revoked before admission", ErrEpochMismatch)
+	}
+	if purgedID, purged := s.hasPurgedManifestFactLocked(m); purged {
+		return s.invalidateAndPersistLocked(rec, fmt.Sprintf("fact %s legally purged before admission", purgedID), ErrPurgedFact)
+	}
+
+	// Idempotent duplicate L3 attestation check (Formal Property 3).
 	if rec.State == StateAdmitted {
 		if att.Assurance >= L3_ADMITTED &&
 			att.AcceptedTokenDigest == m.CompleteTokenDigest &&
 			att.AcceptedTokenCount == m.TotalTokens &&
-			att.PermissionEpoch == m.PermissionEpoch &&
-			att.ContextEpoch == m.ContextEpoch &&
 			!att.ServerTruncated {
 			rec.DuplicateAckCount++
 			if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
@@ -645,31 +808,18 @@ func (s *Store) RecordAdmissionWithAttestation(att ConsumerAttestation) (*Delive
 		return cloneReceipt(rec), ErrConflictingAck
 	}
 
-	// Pre-admit live permission & context epoch re-check (Formal Property 6).
-	activePermEpoch := s.effectiveScopeEpochLocked(m.Scope)
-	if att.PermissionEpoch != m.PermissionEpoch || m.PermissionEpoch != activePermEpoch ||
-		att.ContextEpoch != m.ContextEpoch || m.ContextEpoch != s.contextEpoch {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
-		rec.InvalidationReason = "epoch mismatch or revoked before admission"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return cloneReceipt(rec), ErrEpochMismatch
-	}
-
-	// Server-side truncation or token-count mismatch ALWAYS invalidates (even at L2!).
+	// Server-side truncation or token/byte-count mismatch ALWAYS invalidates (even at L2!).
 	if att.ServerTruncated || (att.AcceptedTokenCount > 0 && att.AcceptedTokenCount != m.TotalTokens) ||
 		(att.AcceptedByteLen > 0 && att.AcceptedByteLen != m.PayloadByteLen) {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
 		rec.AdapterID = att.AdapterID
-		rec.InvalidationReason = "server truncation or accepted token/byte count mismatch"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return cloneReceipt(rec), ErrTokenDigestMismatch
+		return s.invalidateAndPersistLocked(rec, "server truncation or accepted token/byte count mismatch", ErrTokenDigestMismatch)
 	}
 
-	// CRITICAL v2.1 P0 RULE: L2_TIMINGS_OBSERVED (token count match without in-engine token array digest)
-	// caps out at UNVERIFIED_SENT with 0 facts marked admitted!
+	// L2_TIMINGS_OBSERVED caps out at UNVERIFIED_SENT with 0 facts marked admitted!
 	if att.Assurance < L3_ADMITTED {
+		if rec.State == StateUnverifiedSent {
+			rec.DuplicateAckCount++
+		}
 		rec.State = StateUnverifiedSent
 		rec.Assurance = L2_TIMINGS_OBSERVED
 		rec.AdapterID = att.AdapterID
@@ -680,17 +830,18 @@ func (s *Store) RecordAdmissionWithAttestation(att ConsumerAttestation) (*Delive
 		return cloneReceipt(rec), nil
 	}
 
+	// Offline L0_ESTIMATED manifests (TokenizerExact == false) can NEVER promote to L3_ADMITTED!
+	if !m.TokenizerExact {
+		return cloneReceipt(rec), ErrInsufficientAssurance
+	}
+
 	// L3_ADMITTED check: TokenizerID, exact token count, and exact SHA256(final_accepted_token_ids) MUST match!
 	if (att.TokenizerID != "" && att.TokenizerID != m.TokenizerID) ||
 		att.AcceptedTokenCount != m.TotalTokens ||
 		att.AcceptedTokenDigest == "" ||
 		att.AcceptedTokenDigest != m.CompleteTokenDigest {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
 		rec.AdapterID = att.AdapterID
-		rec.InvalidationReason = "in-engine post-template token sequence digest mismatch"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return cloneReceipt(rec), ErrTokenDigestMismatch
+		return s.invalidateAndPersistLocked(rec, "in-engine post-template token sequence digest mismatch", ErrTokenDigestMismatch)
 	}
 
 	admitted := extractEligibleCompleteGroups(m, m.PayloadByteLen, m.TotalTokens)
@@ -704,16 +855,26 @@ func (s *Store) RecordAdmissionWithAttestation(att ConsumerAttestation) (*Delive
 	return cloneReceipt(rec), nil
 }
 
-// RecordAdmission processes an AdmissionAck (delegating to RecordAdmissionWithAttestation when an
-// adapter attestation witness is attached).
+// RecordAdmission processes an AdmissionAck:
+//   - If ack.Attestation != nil, delegates to RecordAdmissionWithAttestation (verifying HMAC witness for L3).
+//   - If ack.ConsumerVerified == true without a cryptographic Attestation witness, fails closed with ErrInsufficientAssurance
+//     (preventing unattested caller self-echo from minting L3_ADMITTED).
+//   - If ack.ConsumerVerified == false, performs live epoch, purge, and (when supplied) digest/count consistency checks,
+//     capping valid unverified ACKs at StateUnverifiedSent (L2_TIMINGS_OBSERVED, 0 admitted facts).
 func (s *Store) RecordAdmission(ack AdmissionAck) (*DeliveryReceipt, error) {
 	if ack.Attestation != nil {
 		return s.RecordAdmissionWithAttestation(*ack.Attestation)
+	}
+	if ack.ConsumerVerified {
+		return nil, ErrInsufficientAssurance
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.readOnly {
+		return nil, ErrReadOnlyStore
+	}
 	rk := receiptKey{RequestID: ack.RequestID, Attempt: ack.Attempt}
 	rec, ok := s.receipts[rk]
 	if !ok {
@@ -722,65 +883,54 @@ func (s *Store) RecordAdmission(ack AdmissionAck) (*DeliveryReceipt, error) {
 	if rec.State == StateInvalidated {
 		return cloneReceipt(rec), ErrReceiptInvalidated
 	}
+	if rec.State == StateAdmitted {
+		// Never downgrade an already L3_ADMITTED receipt via an unverified ACK.
+		return cloneReceipt(rec), ErrConflictingAck
+	}
 
-	if !ack.ConsumerVerified {
-		rec.State = StateUnverifiedSent
-		if rec.Assurance < L2_TIMINGS_OBSERVED {
-			rec.Assurance = L2_TIMINGS_OBSERVED
+	m := rec.Manifest
+	permEp := ack.PermissionEpoch
+	if permEp == 0 {
+		permEp = m.PermissionEpoch
+	}
+	ctxEp := ack.ContextEpoch
+	if ctxEp == 0 {
+		ctxEp = m.ContextEpoch
+	}
+
+	activePermEpoch := s.effectiveScopeEpochLocked(m.Scope)
+	if permEp != m.PermissionEpoch || m.PermissionEpoch != activePermEpoch ||
+		ctxEp != m.ContextEpoch || m.ContextEpoch != s.contextEpoch {
+		return s.invalidateAndPersistLocked(rec, "epoch mismatch or revoked before unverified delivery ack", ErrEpochMismatch)
+	}
+	if purgedID, purged := s.hasPurgedManifestFactLocked(m); purged {
+		return s.invalidateAndPersistLocked(rec, fmt.Sprintf("fact %s legally purged before delivery ack", purgedID), ErrPurgedFact)
+	}
+
+	lengthMismatch := (ack.AcceptedTokenCount > 0 && ack.AcceptedTokenCount != m.TotalTokens) ||
+		(ack.AcceptedByteLen > 0 && ack.AcceptedByteLen != m.PayloadByteLen)
+	digestMismatch := ack.AcceptedTokenDigest != "" && ack.AcceptedTokenDigest != m.CompleteTokenDigest
+
+	if rec.State == StateUnverifiedSent {
+		if lengthMismatch || digestMismatch {
+			return cloneReceipt(rec), ErrConflictingAck
 		}
-		rec.AdmittedFacts = nil
+		rec.DuplicateAckCount++
 		if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
 			return nil, err
 		}
 		return cloneReceipt(rec), nil
 	}
 
-	m := rec.Manifest
-	if rec.State == StateAdmitted {
-		if ack.AcceptedTokenDigest == m.CompleteTokenDigest &&
-			ack.PermissionEpoch == m.PermissionEpoch &&
-			ack.ContextEpoch == m.ContextEpoch {
-			rec.DuplicateAckCount++
-			if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
-				return nil, err
-			}
-			return cloneReceipt(rec), nil
-		}
-		return cloneReceipt(rec), ErrConflictingAck
+	if lengthMismatch || digestMismatch {
+		return s.invalidateAndPersistLocked(rec, "accepted_token_digest or accepted length mismatch", ErrTokenDigestMismatch)
 	}
 
-	activePermEpoch := s.effectiveScopeEpochLocked(m.Scope)
-	if ack.PermissionEpoch != m.PermissionEpoch || m.PermissionEpoch != activePermEpoch ||
-		ack.ContextEpoch != m.ContextEpoch || m.ContextEpoch != s.contextEpoch {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
-		rec.InvalidationReason = "epoch mismatch or revoked before admission"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return cloneReceipt(rec), ErrEpochMismatch
+	rec.State = StateUnverifiedSent
+	if rec.Assurance < L2_TIMINGS_OBSERVED {
+		rec.Assurance = L2_TIMINGS_OBSERVED
 	}
-
-	lengthMismatch := (ack.AcceptedTokenCount > 0 && ack.AcceptedTokenCount != m.TotalTokens) ||
-		(ack.AcceptedByteLen > 0 && ack.AcceptedByteLen != m.PayloadByteLen)
-	if ack.AcceptedTokenDigest == "" || ack.AcceptedTokenDigest != m.CompleteTokenDigest || lengthMismatch {
-		rec.State = StateInvalidated
-		rec.AdmittedFacts = nil
-		rec.InvalidationReason = "accepted_token_digest or accepted length mismatch"
-		_ = s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec})
-		return cloneReceipt(rec), ErrTokenDigestMismatch
-	}
-
-	acceptedBytes := m.PayloadByteLen
-	if ack.AcceptedByteLen > 0 {
-		acceptedBytes = ack.AcceptedByteLen
-	}
-	acceptedTokens := m.TotalTokens
-	if ack.AcceptedTokenCount > 0 {
-		acceptedTokens = ack.AcceptedTokenCount
-	}
-
-	rec.State = StateAdmitted
-	rec.Assurance = L3_ADMITTED
-	rec.AdmittedFacts = extractEligibleCompleteGroups(m, acceptedBytes, acceptedTokens)
+	rec.AdmittedFacts = nil
 	if err := s.persistEntryLocked(journalEntry{Kind: "receipt", Receipt: rec}); err != nil {
 		return nil, err
 	}
@@ -811,11 +961,69 @@ func extractEligibleCompleteGroups(m FinalManifest, acceptedBytes, acceptedToken
 	return admitted
 }
 
+// InvalidatePurgedFact durably records legal erasure of (scope, factID) in the receipt journal and
+// immediately invalidates all non-invalidated receipts (PREPARED, DISPATCHED, UNVERIFIED_SENT, ADMITTED)
+// referencing (scope, factID).
+func (s *Store) InvalidatePurgedFact(scope, factID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.readOnly {
+		return 0, ErrReadOnlyStore
+	}
+	if scope == "" || factID == "" {
+		return 0, errors.New("receipt: scope and fact_id required for purge invalidation")
+	}
+	if err := s.persistEntryLocked(journalEntry{
+		Kind:   "fact_purge",
+		Scope:  scope,
+		FactID: factID,
+	}); err != nil {
+		return 0, err
+	}
+	return s.invalidatePurgedFactLocked(scope, factID), nil
+}
+
+func (s *Store) invalidatePurgedFactLocked(scope, factID string) int {
+	s.purgedFacts[purgedFactRef{Scope: scope, FactID: factID}] = struct{}{}
+	invalidated := 0
+	for _, rec := range s.receipts {
+		if rec.State == StateInvalidated || rec.Manifest.Scope != scope {
+			continue
+		}
+		matched := false
+		for _, sp := range rec.Manifest.GroupSpans {
+			if sp.FactID == factID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, af := range rec.AdmittedFacts {
+				if af.FactID == factID {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			rec.State = StateInvalidated
+			rec.AdmittedFacts = nil
+			rec.InvalidationReason = fmt.Sprintf("fact %s legally purged in scope %s", factID, scope)
+			invalidated++
+		}
+	}
+	return invalidated
+}
+
 // RevokeScopeEpoch advances scope's active permission epoch and invalidates all receipts under older epochs.
 func (s *Store) RevokeScopeEpoch(scope string, newEpoch uint64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.readOnly {
+		return 0, ErrReadOnlyStore
+	}
 	cur := s.effectiveScopeEpochLocked(scope)
 	if newEpoch <= cur {
 		newEpoch = cur + 1
@@ -851,6 +1059,9 @@ func (s *Store) AdvanceContextEpoch(newContextEpoch uint64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.readOnly {
+		return 0, ErrReadOnlyStore
+	}
 	if newContextEpoch <= s.contextEpoch {
 		newContextEpoch = s.contextEpoch + 1
 	}
@@ -912,11 +1123,14 @@ func cloneReceipt(r *DeliveryReceipt) *DeliveryReceipt {
 		return nil
 	}
 	cp := *r
+	cp.AssuranceName = cp.Assurance.String()
 	if len(r.Manifest.GroupSpans) > 0 {
 		cp.Manifest.GroupSpans = append([]render.GroupSpan(nil), r.Manifest.GroupSpans...)
 	}
-	if len(r.AdmittedFacts) > 0 {
+	if r.AdmittedFacts != nil {
 		cp.AdmittedFacts = append([]AdmittedFact(nil), r.AdmittedFacts...)
+	} else {
+		cp.AdmittedFacts = []AdmittedFact{}
 	}
 	return &cp
 }

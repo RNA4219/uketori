@@ -1,6 +1,8 @@
 package index
 
 import (
+	"fmt"
+	"math"
 	"math/bits"
 	"sort"
 )
@@ -63,13 +65,20 @@ type PostingContainer struct {
 
 // SelectPostingCodec chooses the optimal container representation for n postings in [0, universe).
 func SelectPostingCodec(n int, universe uint64) PostingCodecID {
-	if n <= 0 {
+	if n <= 0 || universe == 0 {
 		return CodecEmpty
 	}
-	if n <= inlinePostingCutoff {
+	if n <= inlinePostingCutoff && universe <= uint64(math.MaxUint32)+1 {
 		return CodecInlineSlice
 	}
-	if universe < 8 || uint64(n) >= universe/8 {
+	if universe <= 8 {
+		return CodecDenseBitset
+	}
+	denseThreshold := universe >> 3
+	if (universe & 7) != 0 {
+		denseThreshold++
+	}
+	if universe <= uint64(math.MaxInt32) && uint64(n) >= denseThreshold {
 		return CodecDenseBitset
 	}
 	return CodecEliasFano
@@ -79,45 +88,63 @@ func SelectPostingCodec(n int, universe uint64) PostingCodecID {
 // adaptive hybrid container policy alongside exact 128-doc block impact summaries.
 func BuildPostingContainer(docIDs []uint64, universe uint64, docs []indexedDoc, term string) (*PostingContainer, error) {
 	n := len(docIDs)
+	if n == 0 {
+		return &PostingContainer{
+			codec:    CodecEmpty,
+			n:        0,
+			universe: universe,
+		}, nil
+	}
+	if universe == 0 {
+		return nil, ErrOutOfUniverse
+	}
+	for i, id := range docIDs {
+		if i > 0 && id <= docIDs[i-1] {
+			return nil, fmt.Errorf("%w: docIDs[%d]=%d <= docIDs[%d]=%d", ErrNotMonotone, i, id, i-1, docIDs[i-1])
+		}
+		if universe < math.MaxUint64 && id >= universe {
+			return nil, fmt.Errorf("%w: docID %d >= universe %d", ErrOutOfUniverse, id, universe)
+		}
+	}
+
 	codec := SelectPostingCodec(n, universe)
 	pc := &PostingContainer{
 		codec:    codec,
 		n:        n,
 		universe: universe,
 	}
-	if n == 0 {
-		return pc, nil
-	}
 
-	numBlocks := int((universe + BlockMaxDocSize - 1) >> blockMaxDocShift)
-	blocks := make([]BlockImpactSummary, numBlocks)
-	for _, id := range docIDs {
-		bIdx := int(id >> blockMaxDocShift)
-		bs := &blocks[bIdx]
-		d := &docs[id]
-		if !bs.Present {
-			bs.Present = true
+	if len(docs) > 0 && universe <= uint64(len(docs)) {
+		numBlocks := int(((universe - 1) >> blockMaxDocShift) + 1)
+		blocks := make([]BlockImpactSummary, numBlocks)
+		for _, id := range docIDs {
+			bIdx := int(id >> blockMaxDocShift)
+			bs := &blocks[bIdx]
+			d := &docs[id]
+			if !bs.Present {
+				bs.Present = true
+				for k := 0; k < numBM25FFields; k++ {
+					bs.MinFieldLen[k] = ^uint32(0)
+				}
+			}
 			for k := 0; k < numBM25FFields; k++ {
-				bs.MinFieldLen[k] = ^uint32(0)
+				if d.fieldTF[k] == nil {
+					continue
+				}
+				tf := d.fieldTF[k][term]
+				if tf <= 0 {
+					continue
+				}
+				if uint32(tf) > bs.MaxTF[k] {
+					bs.MaxTF[k] = uint32(tf)
+				}
+				if uint32(d.fieldLens[k]) < bs.MinFieldLen[k] {
+					bs.MinFieldLen[k] = uint32(d.fieldLens[k])
+				}
 			}
 		}
-		for k := 0; k < numBM25FFields; k++ {
-			if d.fieldTF[k] == nil {
-				continue
-			}
-			tf := d.fieldTF[k][term]
-			if tf <= 0 {
-				continue
-			}
-			if uint32(tf) > bs.MaxTF[k] {
-				bs.MaxTF[k] = uint32(tf)
-			}
-			if uint32(d.fieldLens[k]) < bs.MinFieldLen[k] {
-				bs.MinFieldLen[k] = uint32(d.fieldLens[k])
-			}
-		}
+		pc.blockStats = blocks
 	}
-	pc.blockStats = blocks
 
 	switch codec {
 	case CodecInlineSlice:
@@ -242,6 +269,9 @@ func (p *PostingContainer) NextGEQ(target uint64) (uint64, bool) {
 	}
 	switch p.codec {
 	case CodecInlineSlice:
+		if target > math.MaxUint32 {
+			return 0, false
+		}
 		t32 := uint32(target)
 		idx := sort.Search(len(p.inline), func(i int) bool {
 			return p.inline[i] >= t32
@@ -292,7 +322,8 @@ func (p *PostingContainer) CountVisible(visMask []uint64, visCount int) int {
 	case CodecInlineSlice:
 		cnt := 0
 		for _, id := range p.inline {
-			if (visMask[id>>6]>>(id&63))&1 == 1 {
+			wIdx := int(id >> 6)
+			if wIdx < len(visMask) && (visMask[wIdx]>>(id&63))&1 == 1 {
 				cnt++
 			}
 		}
@@ -346,7 +377,7 @@ func (p *PostingContainer) CountVisible(visMask []uint64, visCount int) int {
 					break
 				}
 				docID := ((pos - uint64(idx)) << p.ef.lowWidth) | p.ef.getLow(idx)
-				if (visMask[docID>>6]>>(docID&63))&1 == 1 {
+				if uint64(len(visMask)) > (docID>>6) && (visMask[docID>>6]>>(docID&63))&1 == 1 {
 					cnt++
 				}
 				idx++
@@ -393,8 +424,11 @@ func (p *PostingContainer) NextVisibleFrom(target uint64, visMask []uint64) (uin
 		if !ok {
 			return 0, false
 		}
-		if (visMask[cand>>6]>>(cand&63))&1 == 1 {
+		if uint64(len(visMask)) > (cand>>6) && (visMask[cand>>6]>>(cand&63))&1 == 1 {
 			return cand, true
+		}
+		if cand == math.MaxUint64 {
+			return 0, false
 		}
 		// Advance cur to the next set bit in visMask >= cand+1!
 		nextVis, hasVis := nextSetBit(visMask, cand+1, p.universe)

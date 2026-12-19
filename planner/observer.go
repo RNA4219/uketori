@@ -6,11 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
+
+	"github.com/RNA4219/uketori/render"
 )
 
 var (
@@ -45,21 +46,25 @@ type PhysicalKVKey struct {
 	BlockSizeTokens int    `json:"block_size_tokens"`
 }
 
-// CompatibleWith checks whether an observed slot key matches the active request's physical and security domain.
+// CompatibleWith checks whether an observed slot key strictly matches the active request's physical and security domain.
+// Empty or zero security/model fields are NEVER treated as cross-tenant wildcards.
 func (k PhysicalKVKey) CompatibleWith(req PhysicalKVKey) bool {
-	if k.Scope != "" && req.Scope != "" && k.Scope != req.Scope {
+	if k.Scope != req.Scope {
 		return false
 	}
-	if k.PermissionEpoch != 0 && req.PermissionEpoch != 0 && k.PermissionEpoch != req.PermissionEpoch {
+	if k.PermissionEpoch != req.PermissionEpoch {
 		return false
 	}
-	if k.EngineEpoch != 0 && req.EngineEpoch != 0 && k.EngineEpoch != req.EngineEpoch {
+	if k.EngineEpoch != req.EngineEpoch {
 		return false
 	}
-	if k.ModelWeightsID != "" && req.ModelWeightsID != "" && k.ModelWeightsID != req.ModelWeightsID {
+	if k.ModelWeightsID != req.ModelWeightsID {
 		return false
 	}
-	if k.TokenizerID != "" && req.TokenizerID != "" && k.TokenizerID != req.TokenizerID {
+	if k.TokenizerID != req.TokenizerID {
+		return false
+	}
+	if k.BlockSizeTokens > 0 && req.BlockSizeTokens > 0 && k.BlockSizeTokens != req.BlockSizeTokens {
 		return false
 	}
 	return true
@@ -166,7 +171,7 @@ func NewLlamaCppSlotsObserver(baseURL string, key PhysicalKVKey, timeout time.Du
 		BusyQueuePenaltyMs: 60.0,
 		Key:                key,
 		Timeout:            timeout,
-		Client:             &http.Client{Timeout: timeout},
+		Client:             render.NewLoopbackHTTPClient(false),
 	}
 }
 
@@ -175,22 +180,10 @@ func (o *LlamaCppSlotsObserver) ValidateEndpoint() error {
 	if o == nil || o.BaseURL == "" {
 		return ErrUntrustedObserverEndpoint
 	}
-	u, err := url.Parse(o.BaseURL)
-	if err != nil || u.Host == "" {
-		return ErrUntrustedObserverEndpoint
+	if _, err := render.ValidateLoopbackEndpoint(o.BaseURL, o.AuthenticatedSameScope); err != nil {
+		return fmt.Errorf("%w: %v", ErrUntrustedObserverEndpoint, err)
 	}
-	if o.AuthenticatedSameScope {
-		return nil
-	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return nil
-	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		return nil
-	}
-	return fmt.Errorf("%w: %s", ErrUntrustedObserverEndpoint, host)
+	return nil
 }
 
 // Observe queries GET /slots and falls back cleanly to StateUnknown=true on any failure or mismatch.
@@ -209,7 +202,18 @@ func (o *LlamaCppSlotsObserver) Observe(ctx context.Context, expectedKey Physica
 			Reason:       "observer physical/scope key incompatible with request (unknown -> recompute)",
 		}
 	}
+	u, err := render.ValidateLoopbackEndpoint(o.BaseURL, o.AuthenticatedSameScope)
+	if err != nil {
+		return ObserverSnapshot{
+			Capabilities: CapNone,
+			StateUnknown: true,
+			Reason:       err.Error(),
+		}
+	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tmo := o.Timeout
 	if tmo <= 0 {
 		tmo = 500 * time.Millisecond
@@ -217,13 +221,13 @@ func (o *LlamaCppSlotsObserver) Observe(ctx context.Context, expectedKey Physica
 	reqCtx, cancel := context.WithTimeout(ctx, tmo)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, o.BaseURL+"/slots", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.JoinPath("slots").String(), nil)
 	if err != nil {
 		return ObserverSnapshot{Capabilities: CapNone, StateUnknown: true, Reason: err.Error()}
 	}
-	client := o.Client
-	if client == nil {
-		client = &http.Client{Timeout: tmo}
+	client := render.NewLoopbackHTTPClient(o.AuthenticatedSameScope)
+	if o.AuthenticatedSameScope && o.Client != nil {
+		client = o.Client
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -273,7 +277,7 @@ func (o *LlamaCppSlotsObserver) Observe(ctx context.Context, expectedKey Physica
 	}
 
 	prob := o.DefaultUsableProb
-	if prob <= 0 || prob > 1 {
+	if math.IsNaN(prob) || math.IsInf(prob, 0) || prob <= 0 || prob > 1 {
 		prob = 0.85
 	}
 
@@ -283,9 +287,15 @@ func (o *LlamaCppSlotsObserver) Observe(ctx context.Context, expectedKey Physica
 		if nCache == 0 && rs.NPast > 0 {
 			nCache = rs.NPast
 		}
+		if nCache < 0 {
+			nCache = 0
+		}
 		qWait := 0.0
 		if rs.IsProcessing {
 			qWait = o.BusyQueuePenaltyMs
+			if math.IsNaN(qWait) || math.IsInf(qWait, 0) || qWait < 0 {
+				qWait = 60.0
+			}
 		}
 		slots = append(slots, SlotObservation{
 			SlotID:            rs.ID,

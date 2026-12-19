@@ -13,6 +13,7 @@
 coverage.*
 
 # Local sidecar / scratch files
+*.lock
 *.tsuzuri
 .DS_Store
 Thumbs.db

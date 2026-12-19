@@ -212,6 +212,8 @@ func ComputeCanonicalFactDigest(ev FactEvent) string {
 	enc.writeString(ev.Unit)
 	enc.writeString(ev.Polarity)
 	enc.writeString(ev.Exception)
+	enc.writeSortedStrings(ev.DependsOnRevs)
+	enc.writeString(ev.MandatoryExceptionOfFact)
 	return enc.sumHex()
 }
 
@@ -313,7 +315,7 @@ func validateNoDuplicateKeys(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
-	if err := walkJSONToken(dec, tok); err != nil {
+	if err := walkJSONToken(dec, tok, ""); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -322,7 +324,7 @@ func validateNoDuplicateKeys(data []byte) error {
 	return nil
 }
 
-func walkJSONToken(dec *json.Decoder, tok json.Token) error {
+func walkJSONToken(dec *json.Decoder, tok json.Token, fieldName string) error {
 	switch v := tok.(type) {
 	case json.Delim:
 		switch v {
@@ -337,15 +339,16 @@ func walkJSONToken(dec *json.Decoder, tok json.Token) error {
 				if !ok {
 					return fmt.Errorf("%w: expected string key", ErrInvalidJSON)
 				}
-				if _, dup := seen[key]; dup {
+				normKey := strings.ToLower(key)
+				if _, dup := seen[normKey]; dup {
 					return fmt.Errorf("%w: %q", ErrDuplicateJSONKey, key)
 				}
-				seen[key] = struct{}{}
+				seen[normKey] = struct{}{}
 				valTok, err := dec.Token()
 				if err != nil {
 					return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 				}
-				if err := walkJSONToken(dec, valTok); err != nil {
+				if err := walkJSONToken(dec, valTok, normKey); err != nil {
 					return err
 				}
 			}
@@ -354,18 +357,23 @@ func walkJSONToken(dec *json.Decoder, tok json.Token) error {
 				return fmt.Errorf("%w: unclosed object", ErrInvalidJSON)
 			}
 		case '[':
+			elemCount := 0
 			for dec.More() {
 				elemTok, err := dec.Token()
 				if err != nil {
 					return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 				}
-				if err := walkJSONToken(dec, elemTok); err != nil {
+				if err := walkJSONToken(dec, elemTok, ""); err != nil {
 					return err
 				}
+				elemCount++
 			}
 			endTok, err := dec.Token()
 			if err != nil || endTok != json.Delim(']') {
 				return fmt.Errorf("%w: unclosed array", ErrInvalidJSON)
+			}
+			if fieldName == "byte_span" && elemCount != 2 {
+				return fmt.Errorf("%w: byte_span must contain exactly 2 integers, got %d", ErrInvalidJSON, elemCount)
 			}
 		}
 	case json.Number:
@@ -373,8 +381,9 @@ func walkJSONToken(dec *json.Decoder, tok json.Token) error {
 		if strings.EqualFold(s, "nan") || strings.Contains(strings.ToLower(s), "inf") {
 			return fmt.Errorf("%w: non-finite number %q", ErrInvalidJSON, s)
 		}
-		if f, err := v.Float64(); err == nil && (math.IsNaN(f) || math.IsInf(f, 0)) {
-			return fmt.Errorf("%w: non-finite float %q", ErrInvalidJSON, s)
+		f, err := v.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("%w: out-of-range or non-finite numeric literal %q", ErrInvalidJSON, s)
 		}
 	}
 	return nil

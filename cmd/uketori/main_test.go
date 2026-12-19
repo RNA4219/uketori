@@ -2,9 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/RNA4219/uketori/receipt"
 )
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
@@ -52,66 +59,187 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("render failed: %s", errBuf.String())
 	}
 
-	// 5. prepare
+	// 5A. Offline L0 prepare -> unattested CLI admit MUST cap at UNVERIFIED_SENT (Assurance L2 = 2, 0 admitted facts)!
 	out.Reset()
 	errBuf.Reset()
 	code = runCLI([]string{
 		"prepare",
 		"--store", storeDir,
-		"--request-id", "req-cli-1",
+		"--request-id", "req-cli-l0",
 		"--attempt", "1",
 		"--valid-at", "25",
 		"--scope", "tenant:prod",
 		"--budget", "512",
 	}, nil, &out, &errBuf)
 	if code != 0 {
-		t.Fatalf("prepare failed: %s", errBuf.String())
+		t.Fatalf("offline prepare failed: %s", errBuf.String())
 	}
-	var prepEnv struct {
+	var prepL0 struct {
 		Receipt struct {
-			State    string `json:"state"`
-			Manifest struct {
+			State     string `json:"state"`
+			Assurance int    `json:"assurance"`
+			Manifest  struct {
+				TokenizerExact      bool   `json:"tokenizer_exact"`
 				CompleteTokenDigest string `json:"complete_token_digest"`
 			} `json:"manifest"`
 		} `json:"receipt"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &prepEnv); err != nil {
-		t.Fatalf("decode prepare JSON: %v", err)
+	if err := json.Unmarshal(out.Bytes(), &prepL0); err != nil {
+		t.Fatalf("decode offline prepare JSON: %v", err)
 	}
-	if prepEnv.Receipt.State != "PREPARED" || prepEnv.Receipt.Manifest.CompleteTokenDigest == "" {
-		t.Fatalf("unexpected prepare state: %+v", prepEnv)
+	if prepL0.Receipt.State != "PREPARED" || prepL0.Receipt.Assurance != 0 || prepL0.Receipt.Manifest.TokenizerExact {
+		t.Fatalf("expected offline L0 PREPARED state, got %+v", prepL0)
 	}
 
-	// 6. admit
 	out.Reset()
 	errBuf.Reset()
 	code = runCLI([]string{
 		"admit",
 		"--store", storeDir,
-		"--request-id", "req-cli-1",
+		"--request-id", "req-cli-l0",
 		"--attempt", "1",
-		"--accepted-token-digest", prepEnv.Receipt.Manifest.CompleteTokenDigest,
-		"--permission-epoch", "1",
-		"--context-epoch", "1",
+		"--accepted-token-digest", prepL0.Receipt.Manifest.CompleteTokenDigest,
 	}, nil, &out, &errBuf)
 	if code != 0 {
-		t.Fatalf("admit failed: %s", errBuf.String())
+		t.Fatalf("unattested admit failed: %s", errBuf.String())
+	}
+	var admL2 struct {
+		State         string `json:"state"`
+		Assurance     int    `json:"assurance"`
+		AdmittedFacts []any  `json:"admitted_facts"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &admL2); err != nil {
+		t.Fatalf("decode unattested admit JSON: %v", err)
+	}
+	if admL2.State != "UNVERIFIED_SENT" || admL2.Assurance != 2 || len(admL2.AdmittedFacts) != 0 {
+		t.Fatalf("expected unattested CLI admit to cap at UNVERIFIED_SENT (L2) with 0 facts, got %+v", admL2)
+	}
+
+	// 5B. Exact L1 prepare (mock loopback /tokenize) + signed L3 HMAC ConsumerAttestation -> ADMITTED (L3 = 3, 2 facts)!
+	tokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		type piece struct {
+			ID    uint32 `json:"id"`
+			Piece string `json:"piece"`
+		}
+		toks := make([]piece, 0, len(body.Content))
+		for i, ch := range body.Content {
+			toks = append(toks, piece{ID: uint32(200 + int(ch) + (i % 5)), Piece: string(ch)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"tokens": toks})
+	}))
+	defer tokSrv.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{
+		"prepare",
+		"--store", storeDir,
+		"--request-id", "req-cli-l3",
+		"--attempt", "1",
+		"--valid-at", "25",
+		"--scope", "tenant:prod",
+		"--budget", "Full",
+		"--llama-url", tokSrv.URL,
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("L1 prepare failed: %s", errBuf.String())
+	}
+	var prepL1 struct {
+		Receipt struct {
+			State     string `json:"state"`
+			Assurance int    `json:"assurance"`
+			Manifest  struct {
+				TokenizerID    string `json:"tokenizer_id"`
+				TokenizerExact bool   `json:"tokenizer_exact"`
+				PayloadByteLen int    `json:"payload_byte_len"`
+			} `json:"manifest"`
+		} `json:"receipt"`
+		Rendered struct {
+			Tokenization struct {
+				IDs []uint32 `json:"ids"`
+			} `json:"tokenization"`
+		} `json:"rendered"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &prepL1); err != nil {
+		t.Fatalf("decode L1 prepare JSON: %v", err)
+	}
+	if prepL1.Receipt.Assurance != 1 || !prepL1.Receipt.Manifest.TokenizerExact {
+		t.Fatalf("expected L1_TOKENIZED exact prepare, got %+v", prepL1.Receipt)
+	}
+
+	hmacKey := []byte("cli-in-engine-consumer-secret32!")
+	att, err := receipt.NewSignedInEngineAttestation(
+		hmacKey,
+		"in-engine-cli-v1",
+		prepL1.Receipt.Manifest.TokenizerID,
+		"req-cli-l3",
+		1,
+		prepL1.Rendered.Tokenization.IDs,
+		prepL1.Receipt.Manifest.PayloadByteLen,
+		false,
+		1,
+		1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attBytes, _ := json.Marshal(att)
+	attPath := filepath.Join(t.TempDir(), "attestation.json")
+	if err := os.WriteFile(attPath, attBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI([]string{
+		"admit",
+		"--store", storeDir,
+		"--request-id", "req-cli-l3",
+		"--attempt", "1",
+		"--attestation-file", attPath,
+		"--consumer-key-hex", hex.EncodeToString(hmacKey),
+		"--require-l3",
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("signed L3 admit failed: %s", errBuf.String())
 	}
 	var admRec struct {
 		State         string `json:"state"`
+		Assurance     int    `json:"assurance"`
 		AdmittedFacts []any  `json:"admitted_facts"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &admRec); err != nil {
-		t.Fatalf("decode admit JSON: %v", err)
+		t.Fatalf("decode L3 admit JSON: %v", err)
 	}
-	if admRec.State != "ADMITTED" || len(admRec.AdmittedFacts) != 2 {
-		t.Fatalf("expected ADMITTED with 2 facts, got %+v", admRec)
+	if admRec.State != "ADMITTED" || admRec.Assurance != 3 || len(admRec.AdmittedFacts) != 2 {
+		t.Fatalf("expected ADMITTED (L3) with 2 facts, got %+v", admRec)
 	}
 
-	// 7. inspect & verify
+	// 6. Positional trailing args, --json=false, and nonexistent --store on verify must fail closed!
 	out.Reset()
 	errBuf.Reset()
-	if code = runCLI([]string{"inspect", "--store", storeDir, "--request-id", "req-cli-1"}, nil, &out, &errBuf); code != 0 {
+	if code = runCLI([]string{"verify", "--store", storeDir, "unexpected_arg"}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected non-zero exit on unexpected positional arg")
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code = runCLI([]string{"verify", "--store", storeDir, "--json=false"}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected non-zero exit on --json=false")
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code = runCLI([]string{"verify", "--store", filepath.Join(storeDir, "does-not-exist")}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected non-zero exit on nonexistent --store directory")
+	}
+
+	// 7. inspect & verify on valid store
+	out.Reset()
+	errBuf.Reset()
+	if code = runCLI([]string{"inspect", "--store", storeDir, "--request-id", "req-cli-l3"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("inspect failed: %s", errBuf.String())
 	}
 	out.Reset()

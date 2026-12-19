@@ -3,6 +3,7 @@ package planner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -316,5 +317,69 @@ func TestIterativeDinkelbachComputeJCAAndSessionBootstrap(t *testing.T) {
 	boot := SessionPairedBootstrap(sessions, 2000, 0x20261218, 0.05, 0.01)
 	if !boot.AdoptEnergyPlan || boot.JCARatioUpperBound >= 1.0 || boot.AccuracyDeltaLower <= -0.01 {
 		t.Fatalf("expected session paired bootstrap to confirm energy adoption, got %+v", boot)
+	}
+}
+
+func TestHardenedPlannerModesNaNGuardsAndKVTenantIsolation(t *testing.T) {
+	pl := NewPlanner(render.NewByteEstimator(), UnknownObserver{})
+	if _, err := pl.Plan(context.Background(), PlanRequest{Mode: Mode("bogus_mode")}); !errors.Is(err, ErrInvalidPlannerMode) {
+		t.Fatalf("expected ErrInvalidPlannerMode, got %v", err)
+	}
+
+	// Empty slot security fields must NEVER act as wildcards matching a tenant-scoped request.
+	reqKey := PhysicalKVKey{ModelWeightsID: "m1", TokenizerID: "t1", Scope: "tenant:a", PermissionEpoch: 2, EngineEpoch: 1}
+	emptySlotKey := PhysicalKVKey{}
+	if emptySlotKey.CompatibleWith(reqKey) {
+		t.Fatalf("empty PhysicalKVKey must not match scoped request key as wildcard")
+	}
+
+	// ComputeJCA rejects negative / NaN / Inf energies.
+	if !math.IsNaN(ComputeJCA([]float64{-1.0, 5.0}, []bool{true, true})) {
+		t.Fatalf("expected NaN on negative energy in ComputeJCA")
+	}
+	if !math.IsNaN(ComputeJCA([]float64{math.NaN(), 5.0}, []bool{true, true})) {
+		t.Fatalf("expected NaN on NaN energy in ComputeJCA")
+	}
+
+	// SessionPairedBootstrap requires >= 2 sessions and rejects NaN / negative energies.
+	oneSess := []SessionTrial{{
+		SessionID:    "s1",
+		BaseEnergies: []float64{20.0, 20.0},
+		BaseCorrects: []bool{true, true},
+		CandEnergies: []float64{10.0, 10.0},
+		CandCorrects: []bool{true, true},
+	}}
+	if b1 := SessionPairedBootstrap(oneSess, 500, 1, 0.05, 0.01); b1.AdoptEnergyPlan {
+		t.Fatalf("1-session bootstrap has zero variance and must not permit AdoptEnergyPlan=true")
+	}
+	nanSess := []SessionTrial{
+		oneSess[0],
+		{
+			SessionID:    "s2",
+			BaseEnergies: []float64{math.NaN(), 20.0},
+			BaseCorrects: []bool{true, true},
+			CandEnergies: []float64{10.0, 10.0},
+			CandCorrects: []bool{true, true},
+		},
+	}
+	if bNaN := SessionPairedBootstrap(nanSess, 500, 1, 0.05, 0.01); bNaN.AdoptEnergyPlan {
+		t.Fatalf("NaN energy session must fail closed with AdoptEnergyPlan=false")
+	}
+
+	// Zero-quality evaluation must serialize cleanly to JSON without +Inf Marshal error.
+	cands := makePlanCandidates(2)
+	zeroQualModel := DefaultCostModel()
+	zeroQualModel.BaseQuality = 0
+	zeroRes, err := pl.Plan(context.Background(), PlanRequest{
+		Mode:       ModeShadow,
+		Candidates: cands,
+		Model:      &zeroQualModel,
+		RenderBase: render.RenderRequest{SystemPrompt: "S", UserQuery: "Q"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, jErr := json.Marshal(zeroRes); jErr != nil {
+		t.Fatalf("PlanResult with 0 quality failed JSON serialization: %v", jErr)
 	}
 }

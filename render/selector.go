@@ -1,6 +1,7 @@
 package render
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -73,7 +74,6 @@ func (r *Renderer) NaiveTopKSelect(baseReq RenderRequest, candidates []EvidenceC
 	var lastValid RenderResult
 	hasValid := false
 
-	// Start with empty set check.
 	emptyReq := baseReq
 	emptyReq.Groups = nil
 	if res0, err := r.Render(emptyReq); err == nil {
@@ -86,7 +86,7 @@ func (r *Renderer) NaiveTopKSelect(baseReq RenderRequest, candidates []EvidenceC
 		groups := make([]AtomicFactGroup, len(trial))
 		for i := range trial {
 			g := trial[i].Group
-			g.Mandatory = true // require all trial items to fit without silent tail drop
+			g.Mandatory = true
 			groups[i] = g
 		}
 		tReq := baseReq
@@ -108,7 +108,7 @@ func (r *Renderer) NaiveTopKSelect(baseReq RenderRequest, candidates []EvidenceC
 // Coverage(S) - alpha*Redundancy(S) - beta*Energy(S) verified via full-string retokenization.
 func (r *Renderer) SelectAndRender(
 	baseReq RenderRequest,
-	candidates []EvidenceCandidate,
+	rawCandidates []EvidenceCandidate,
 	pol *SelectionPolicy,
 ) (SelectionResult, error) {
 	policy := DefaultSelectionPolicy()
@@ -119,29 +119,53 @@ func (r *Renderer) SelectAndRender(
 		policy.MaxExactSearchSize = 18
 	}
 
-	n := len(candidates)
+	n := len(rawCandidates)
 	if n == 0 {
-		res, err := r.Render(baseReq)
+		emptyReq := baseReq
+		emptyReq.Groups = nil
+		res, err := r.Render(emptyReq)
 		if err != nil {
 			return SelectionResult{}, err
 		}
-		return SelectionResult{Rendered: res}, nil
+		energy := float64(res.AddedEvidenceTokens) * policy.JoulesPerToken
+		return SelectionResult{
+			EnergyCost:     energy,
+			ObjectiveScore: -policy.BetaEnergy * energy,
+			Rendered:       res,
+		}, nil
 	}
 
-	for i := range candidates {
-		if err := candidates[i].Group.Validate(); err != nil {
+	// Normalize candidates and automatically propagate AtomicFactGroup.DependsOnRevs and MandatoryExceptionOfFact.
+	candidates := make([]EvidenceCandidate, n)
+	for i := range rawCandidates {
+		c := rawCandidates[i]
+		if err := c.Group.Validate(); err != nil {
 			return SelectionResult{}, err
 		}
+		c.DependsOn = mergeUniqueStrings(c.DependsOn, c.Group.DependsOnRevs)
+		if c.ExceptionTo == "" && c.Group.MandatoryExceptionOfFact != "" {
+			c.ExceptionTo = c.Group.MandatoryExceptionOfFact
+		}
+		candidates[i] = c
 	}
 
-	// Build directed required-inclusion closure graph:
-	// - u.DependsOn -> dep (u requires dep)
-	// - u.ExceptionTo == base -> bidirectional (u <-> base: never emit base rule without active visible exception!)
-	// - u.ConditionOf == parent -> bidirectional (u <-> parent: never emit parent without qualifying condition!)
-	idToIdx := make(map[string]int, n*2)
+	// Map both FactID and RevDigest to ALL matching candidate indices so multiple revisions sharing
+	// a FactID never overwrite each other's mandatory exception closure edges.
+	idToIndices := make(map[string][]int, n*2)
+	appendUniqueIdx := func(key string, idx int) {
+		if key == "" {
+			return
+		}
+		for _, ex := range idToIndices[key] {
+			if ex == idx {
+				return
+			}
+		}
+		idToIndices[key] = append(idToIndices[key], idx)
+	}
 	for i, c := range candidates {
-		idToIdx[c.Group.FactID] = i
-		idToIdx[c.Group.RevDigest] = i
+		appendUniqueIdx(c.Group.FactID, i)
+		appendUniqueIdx(c.Group.RevDigest, i)
 	}
 
 	reqAdj := make([][]int, n)
@@ -160,35 +184,43 @@ func (r *Renderer) SelectAndRender(
 
 	for i, c := range candidates {
 		for _, depID := range c.DependsOn {
-			if depIdx, ok := idToIdx[depID]; ok {
-				addEdge(i, depIdx)
+			if targets := idToIndices[depID]; len(targets) > 0 {
+				for _, depIdx := range targets {
+					addEdge(i, depIdx)
+				}
 			} else {
-				// Dependency absent from visible pool -> candidate i cannot be safely emitted!
+				// Dependency absent/expired/out-of-scope -> candidate i cannot be safely emitted!
 				invalidSeed[i] = true
 			}
 		}
 		if c.ExceptionTo != "" {
-			if baseIdx, ok := idToIdx[c.ExceptionTo]; ok {
-				addEdge(i, baseIdx)
-				addEdge(baseIdx, i)
+			if targets := idToIndices[c.ExceptionTo]; len(targets) > 0 {
+				for _, baseIdx := range targets {
+					addEdge(i, baseIdx)
+					addEdge(baseIdx, i)
+				}
 			} else {
 				invalidSeed[i] = true
 			}
 		}
 		if c.ConditionOf != "" {
-			if parentIdx, ok := idToIdx[c.ConditionOf]; ok {
-				addEdge(i, parentIdx)
-				addEdge(parentIdx, i)
+			if targets := idToIndices[c.ConditionOf]; len(targets) > 0 {
+				for _, parentIdx := range targets {
+					addEdge(i, parentIdx)
+					addEdge(parentIdx, i)
+				}
 			} else {
 				invalidSeed[i] = true
 			}
 		}
 	}
 
-	// Compute transitive closure bitmask (or slice) for every item i.
+	// Compute transitive closure for every item i.
 	closures := make([][]int, n)
 	closureValid := make([]bool, n)
+	inClosure := make([][]bool, n)
 	for i := 0; i < n; i++ {
+		inClosure[i] = make([]bool, n)
 		vis := make([]bool, n)
 		queue := []int{i}
 		vis[i] = true
@@ -212,6 +244,7 @@ func (r *Renderer) SelectAndRender(
 			for j := 0; j < n; j++ {
 				if vis[j] {
 					closures[i] = append(closures[i], j)
+					inClosure[i][j] = true
 				}
 			}
 		}
@@ -230,7 +263,7 @@ func (r *Renderer) SelectAndRender(
 		}
 	}
 
-	// Precompute pairwise redundancy similarity matrix Sim[i][j] in [0, 1].
+	// Precompute bidirectional pairwise redundancy similarity matrix Sim[i][j] in [0, 1].
 	tokSets := make([]map[string]struct{}, n)
 	for i, c := range candidates {
 		tokSets[i] = extractRedundancyTokens(c.Group)
@@ -240,13 +273,9 @@ func (r *Renderer) SelectAndRender(
 		simMatrix[i] = make([]float64, n)
 	}
 	for i := 0; i < n; i++ {
-		inClosureOfI := make(map[int]bool, len(closures[i]))
-		for _, reqIdx := range closures[i] {
-			inClosureOfI[reqIdx] = true
-		}
 		for j := i + 1; j < n; j++ {
-			// Complementary facts linked by dependency/exception/condition closure are never redundant duplicates.
-			if inClosureOfI[j] {
+			// Complementary facts linked in either direction by dependency/exception/condition closure are never redundant duplicates.
+			if inClosure[i][j] || inClosure[j][i] {
 				continue
 			}
 			sim := 0.0
@@ -263,8 +292,21 @@ func (r *Renderer) SelectAndRender(
 		}
 	}
 
-	// Evaluate a closed boolean selection mask via full-string retokenization!
-	evalClosedMask := func(chosen []bool) (SelectionResult, bool, error) {
+	// Measure notice token allowance for bounded non-monotonic pruning slack.
+	const baseBPESlack = 8
+	noticeAllowance := 0
+	if baseReq.Notice != "" && !baseReq.AlwaysIncludeNotice {
+		tok := r.tokenizer
+		if tok == nil {
+			tok = NewByteEstimator()
+		}
+		if nt, err := tok.Tokenize("[Notice] " + baseReq.Notice + "\n"); err == nil {
+			noticeAllowance = nt.Count() + 2
+		}
+	}
+	pruningSlack := baseBPESlack + noticeAllowance
+
+	evalClosedMask := func(chosen []bool, computeOvershoot bool) (SelectionResult, bool, int, error) {
 		var selected []EvidenceCandidate
 		var dropped []EvidenceCandidate
 		var groups []AtomicFactGroup
@@ -274,7 +316,7 @@ func (r *Renderer) SelectAndRender(
 			if chosen[i] {
 				selected = append(selected, c)
 				g := c.Group
-				g.Mandatory = true // require full-string Render to include EVERY selected item without dropping!
+				g.Mandatory = true
 				groups = append(groups, g)
 				chosenIndices = append(chosenIndices, i)
 			} else {
@@ -282,22 +324,54 @@ func (r *Renderer) SelectAndRender(
 			}
 		}
 
-		// Preserve dependency/exception precedence order (base rule -> exception -> condition).
 		orderedGroups, orderedCands := orderSelectedForRender(selected, groups)
 
 		tReq := baseReq
 		tReq.Groups = orderedGroups
-		// If we excluded some candidates and caller provided a truncation Notice, reflect truncation truthfully.
 		if len(dropped) > 0 && baseReq.Notice != "" {
 			tReq.AlwaysIncludeNotice = true
 		}
 
 		rendered, err := r.Render(tReq)
-		if err != nil {
-			if err == ErrInsufficientBudget {
-				return SelectionResult{}, false, nil
+		if err != nil && errors.Is(err, ErrInsufficientBudget) && len(orderedGroups) == 0 && !baseReq.AlwaysIncludeNotice {
+			// When 0 groups are selected and AlwaysIncludeNotice was not requested by caller, fall back cleanly to 0 groups + 0 notice.
+			tReqNoNotice := baseReq
+			tReqNoNotice.Groups = nil
+			tReqNoNotice.Notice = ""
+			tReqNoNotice.AlwaysIncludeNotice = false
+			rendered, err = r.Render(tReqNoNotice)
+			if err == nil && len(dropped) > 0 {
+				for _, dc := range dropped {
+					rendered.DroppedGroups = append(rendered.DroppedGroups, dc.Group)
+				}
 			}
-			return SelectionResult{}, false, err
+		}
+		if err != nil {
+			if errors.Is(err, ErrInsufficientBudget) {
+				overshoot := pruningSlack + 1
+				if computeOvershoot && (!baseReq.Budget.Unlimited || baseReq.Budget.MaxTotalContext > 0) {
+					probeReq := tReq
+					probeReq.Budget = FullBudget(0)
+					if probeRes, pErr := r.Render(probeReq); pErr == nil {
+						over := 0
+						if !baseReq.Budget.Unlimited && probeRes.AddedEvidenceTokens > baseReq.Budget.MaxAddedTokens {
+							over = max(over, probeRes.AddedEvidenceTokens-baseReq.Budget.MaxAddedTokens)
+						}
+						if baseReq.Budget.MaxTotalContext > 0 && probeRes.TotalTokens > baseReq.Budget.MaxTotalContext {
+							over = max(over, probeRes.TotalTokens-baseReq.Budget.MaxTotalContext)
+						}
+						overshoot = over
+					}
+				}
+				return SelectionResult{}, false, overshoot, nil
+			}
+			return SelectionResult{}, false, 0, err
+		}
+
+		if len(dropped) > 0 && len(rendered.DroppedGroups) == 0 {
+			for _, dc := range dropped {
+				rendered.DroppedGroups = append(rendered.DroppedGroups, dc.Group)
+			}
 		}
 
 		var coverage float64
@@ -321,11 +395,11 @@ func (r *Renderer) SelectAndRender(
 			EnergyCost:         energy,
 			ObjectiveScore:     obj,
 			Rendered:           rendered,
-		}, true, nil
+		}, true, 0, nil
 	}
 
 	// Verify mandatory baseline closure fits first!
-	bestRes, fitsMandatory, err := evalClosedMask(mandatorySet)
+	bestRes, fitsMandatory, _, err := evalClosedMask(mandatorySet, false)
 	if err != nil {
 		return SelectionResult{}, err
 	}
@@ -333,16 +407,20 @@ func (r *Renderer) SelectAndRender(
 		return SelectionResult{}, ErrInsufficientBudget
 	}
 
-	if baseReq.Budget.Unlimited {
-		// Full mode must select all valid candidates; fail closed if any candidate is invalid or exceeds MaxTotalContext.
-		allMask := make([]bool, n)
-		for i := 0; i < n; i++ {
-			if !closureValid[i] {
-				return SelectionResult{}, ErrInsufficientBudget
-			}
-			allMask[i] = true
+	// Construct mask of all closure-valid candidates (optional candidates with broken/expired dependencies are withheld).
+	allValidMask := make([]bool, n)
+	hasAnyValid := false
+	for i := 0; i < n; i++ {
+		if closureValid[i] {
+			allValidMask[i] = true
+			hasAnyValid = true
 		}
-		fullRes, ok, err := evalClosedMask(allMask)
+	}
+
+	// Only short-circuit in Unlimited (Full) mode when MaxTotalContext is unconstrained (<= 0);
+	// when MaxTotalContext > 0, run subset optimization if allValidMask exceeds MaxTotalContext!
+	if baseReq.Budget.Unlimited && baseReq.Budget.MaxTotalContext <= 0 {
+		fullRes, ok, _, err := evalClosedMask(allValidMask, false)
 		if err != nil {
 			return SelectionResult{}, err
 		}
@@ -352,39 +430,53 @@ func (r *Renderer) SelectAndRender(
 		return fullRes, nil
 	}
 
-	if n <= policy.MaxExactSearchSize {
-		// Exact branch-and-bound over closed subsets (deduplicating identical closed bitmasks!).
-		visitedMasks := make(map[uint64]struct{})
-		maskToU64 := func(m []bool) uint64 {
-			var bits uint64
-			for i, b := range m {
-				if b {
-					bits |= uint64(1) << uint(i)
-				}
-			}
-			return bits
+	// Pre-evaluate allValidMask upfront so non-monotonic Notice disappearance (len(dropped)==0) or BPE merges are never missed.
+	if hasAnyValid {
+		if fullCand, ok, _, fErr := evalClosedMask(allValidMask, false); fErr != nil {
+			return SelectionResult{}, fErr
+		} else if ok && isSelectionBetter(fullCand, bestRes) {
+			bestRes = fullCand
+		}
+	}
+
+	runGreedy := n > policy.MaxExactSearchSize
+	if !runGreedy {
+		// Arbitrary-length packed byte key avoids uint64(1)<<64 shift overflow when n >= 64,
+		// and maxExactDFSStates prevents exponential blowup if caller sets a large MaxExactSearchSize.
+		const maxExactDFSStates = 4096
+		visitedMasks := make(map[string]struct{})
+		visitedMasks[maskToKey(mandatorySet)] = struct{}{}
+		if hasAnyValid {
+			visitedMasks[maskToKey(allValidMask)] = struct{}{}
 		}
 
 		var dfs func(idx int, cur []bool) error
 		dfs = func(idx int, cur []bool) error {
-			mBits := maskToU64(cur)
-			if _, seen := visitedMasks[mBits]; !seen {
-				visitedMasks[mBits] = struct{}{}
-				candRes, fits, err := evalClosedMask(cur)
+			if len(visitedMasks) >= maxExactDFSStates {
+				runGreedy = true
+				return nil
+			}
+			mKey := maskToKey(cur)
+			if _, seen := visitedMasks[mKey]; !seen {
+				visitedMasks[mKey] = struct{}{}
+				candRes, fits, overshoot, err := evalClosedMask(cur, true)
 				if err != nil {
 					return err
 				}
 				if !fits {
-					// Monotone pruning: adding more facts generally increases rendered size,
-					// though allow 1-token BPE boundary slack only when needed; if over budget by >4 tokens, prune branch!
-					return nil
-				}
-				if isSelectionBetter(candRes, bestRes) {
+					if overshoot > pruningSlack {
+						return nil
+					}
+				} else if isSelectionBetter(candRes, bestRes) {
 					bestRes = candRes
 				}
 			}
 
 			for next := idx; next < n; next++ {
+				if len(visitedMasks) >= maxExactDFSStates {
+					runGreedy = true
+					return nil
+				}
 				if cur[next] || !closureValid[next] {
 					continue
 				}
@@ -402,11 +494,17 @@ func (r *Renderer) SelectAndRender(
 		if err := dfs(0, mandatorySet); err != nil {
 			return SelectionResult{}, err
 		}
-		return bestRes, nil
+		if !runGreedy {
+			return bestRes, nil
+		}
 	}
 
 	// Greedy closure-marginal gain with full-string retokenization for large candidate pools (n > MaxExactSearchSize).
 	curMask := append([]bool(nil), mandatorySet...)
+	curBest := bestRes
+	if mandatoryRes, ok, _, _ := evalClosedMask(curMask, false); ok {
+		curBest = mandatoryRes
+	}
 	for {
 		improved := false
 		var stepBest SelectionResult
@@ -421,18 +519,18 @@ func (r *Renderer) SelectAndRender(
 			for _, reqIdx := range closures[i] {
 				trialMask[reqIdx] = true
 			}
-			candRes, fits, err := evalClosedMask(trialMask)
+			candRes, fits, _, err := evalClosedMask(trialMask, false)
 			if err != nil {
 				return SelectionResult{}, err
 			}
 			if !fits {
 				continue
 			}
-			deltaObj := candRes.ObjectiveScore - bestRes.ObjectiveScore
+			deltaObj := candRes.ObjectiveScore - curBest.ObjectiveScore
 			if deltaObj <= 1e-12 {
 				continue
 			}
-			deltaTok := candRes.Rendered.AddedEvidenceTokens - bestRes.Rendered.AddedEvidenceTokens
+			deltaTok := candRes.Rendered.AddedEvidenceTokens - curBest.Rendered.AddedEvidenceTokens
 			if deltaTok <= 0 {
 				deltaTok = 1
 			}
@@ -447,11 +545,51 @@ func (r *Renderer) SelectAndRender(
 		if !improved {
 			break
 		}
-		bestRes = stepBest
+		curBest = stepBest
 		curMask = stepMask
+		if isSelectionBetter(curBest, bestRes) {
+			bestRes = curBest
+		}
 	}
 
 	return bestRes, nil
+}
+
+func maskToKey(m []bool) string {
+	buf := make([]byte, (len(m)+7)/8)
+	for i, b := range m {
+		if b {
+			buf[i>>3] |= byte(1) << uint(i&7)
+		}
+	}
+	return string(buf)
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func isSelectionBetter(a, b SelectionResult) bool {
@@ -464,22 +602,77 @@ func isSelectionBetter(a, b SelectionResult) bool {
 	return a.Rendered.TotalTokens < b.Rendered.TotalTokens
 }
 
-// orderSelectedForRender orders base rules before their exceptions and exceptions before their qualifying conditions.
-func orderSelectedForRender(cands []EvidenceCandidate, groups []AtomicFactGroup) ([]AtomicFactGroup, []EvidenceCandidate) {
-	n := len(cands)
+// orderSelectedForRender orders base rules before their exceptions and exceptions before their qualifying conditions
+// deterministically and independently of input slice order.
+func orderSelectedForRender(rawCands []EvidenceCandidate, rawGroups []AtomicFactGroup) ([]AtomicFactGroup, []EvidenceCandidate) {
+	n := len(rawCands)
 	if n <= 1 {
-		return groups, cands
+		return rawGroups, rawCands
 	}
-	idToIdx := make(map[string]int, n*2)
-	for i, c := range cands {
-		idToIdx[c.Group.FactID] = i
-		idToIdx[c.Group.RevDigest] = i
+
+	// Pre-sort canonically by (FactID, RevDigest) so ties and cyclic components are 100% input-order independent.
+	type pair struct {
+		cand  EvidenceCandidate
+		group AtomicFactGroup
+	}
+	pairs := make([]pair, n)
+	for i := 0; i < n; i++ {
+		pairs[i] = pair{cand: rawCands[i], group: rawGroups[i]}
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		if pairs[i].group.FactID != pairs[j].group.FactID {
+			return pairs[i].group.FactID < pairs[j].group.FactID
+		}
+		return pairs[i].group.RevDigest < pairs[j].group.RevDigest
+	})
+
+	cands := make([]EvidenceCandidate, n)
+	groups := make([]AtomicFactGroup, n)
+	idToIndices := make(map[string][]int, n*2)
+	addIdx := func(k string, idx int) {
+		if k == "" {
+			return
+		}
+		for _, ex := range idToIndices[k] {
+			if ex == idx {
+				return
+			}
+		}
+		idToIndices[k] = append(idToIndices[k], idx)
+	}
+	for i := 0; i < n; i++ {
+		cands[i] = pairs[i].cand
+		groups[i] = pairs[i].group
+		addIdx(groups[i].FactID, i)
+		addIdx(groups[i].RevDigest, i)
 	}
 
 	adj := make([][]int, n)
 	inDeg := make([]int, n)
-	addPrec := func(before, after int) {
-		if before == after {
+	canReach := func(src, target int) bool {
+		if src == target {
+			return true
+		}
+		vis := make([]bool, n)
+		q := []int{src}
+		vis[src] = true
+		for len(q) > 0 {
+			u := q[0]
+			q = q[1:]
+			for _, v := range adj[u] {
+				if v == target {
+					return true
+				}
+				if !vis[v] {
+					vis[v] = true
+					q = append(q, v)
+				}
+			}
+		}
+		return false
+	}
+	addPrecIfDAG := func(before, after int) {
+		if before == after || canReach(after, before) {
 			return
 		}
 		for _, ex := range adj[before] {
@@ -491,29 +684,24 @@ func orderSelectedForRender(cands []EvidenceCandidate, groups []AtomicFactGroup)
 		inDeg[after]++
 	}
 
+	// Stage 1: Mandatory structural hierarchy edges (base -> exception -> condition) take strict precedence.
 	for i, c := range cands {
 		if c.ExceptionTo != "" {
-			if bIdx, ok := idToIdx[c.ExceptionTo]; ok {
-				addPrec(bIdx, i) // base rule precedes its exception
+			for _, bIdx := range idToIndices[c.ExceptionTo] {
+				addPrecIfDAG(bIdx, i)
 			}
 		}
 		if c.ConditionOf != "" {
-			if pIdx, ok := idToIdx[c.ConditionOf]; ok {
-				addPrec(pIdx, i) // exception precedes its qualifying condition
+			for _, pIdx := range idToIndices[c.ConditionOf] {
+				addPrecIfDAG(pIdx, i)
 			}
 		}
+	}
+	// Stage 2: General DependsOn edges added only when they do not invert Stage 1 hierarchy.
+	for i, c := range cands {
 		for _, dep := range c.DependsOn {
-			if dIdx, ok := idToIdx[dep]; ok && dIdx != i {
-				// Only add if no reverse edge already exists.
-				hasRev := false
-				for _, x := range adj[i] {
-					if x == dIdx {
-						hasRev = true
-					}
-				}
-				if !hasRev {
-					addPrec(dIdx, i)
-				}
+			for _, dIdx := range idToIndices[dep] {
+				addPrecIfDAG(dIdx, i)
 			}
 		}
 	}

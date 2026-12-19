@@ -2,12 +2,21 @@ package index
 
 import (
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"sort"
 	"sync"
 
 	"github.com/RNA4219/uketori/factlog"
+)
+
+var (
+	// ErrInvalidTopK indicates a non-positive TopK parameter was requested.
+	ErrInvalidTopK = errors.New("index: top_k must be >= 1")
+	// ErrInvalidBM25FConfig indicates non-finite or negative BM25F scoring weights/saturation parameters.
+	ErrInvalidBM25FConfig = errors.New("index: invalid BM25F configuration")
 )
 
 // Field indices for multi-field BM25F.
@@ -52,6 +61,7 @@ type indexedDoc struct {
 // and top-k traversal via Block-Max WAND / MaxScore dynamic upper-bound pruning.
 type FrozenSegment struct {
 	ID                   int
+	Scope                string
 	TokenizerVersion     string
 	Docs                 []indexedDoc
 	DocByRev             map[string]uint64
@@ -72,6 +82,8 @@ func (s *FrozenSegment) VerifyCRC() bool {
 func (s *FrozenSegment) computeCRC() uint32 {
 	h := crc32.NewIEEE()
 	_, _ = h.Write([]byte(s.TokenizerVersion))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(s.Scope))
 	var tmp [8]byte
 	binary.LittleEndian.PutUint64(tmp[:], uint64(len(s.Docs)))
 	_, _ = h.Write(tmp[:])
@@ -276,11 +288,13 @@ func (e *Engine) syncDeltaLocked() int {
 			continue
 		}
 		var customVec []float64
-		modelVer := DefaultEmbeddingModelVersion
+		modelVer := BuiltinProjectionModelVersion
 		if vv, ok := e.versionedVectors[rev.ScopedBundleDigest]; ok && vv.RevDigest == rev.ScopedBundleDigest {
 			customVec = vv.Vector
 			if vv.ModelVersion != "" {
 				modelVer = vv.ModelVersion
+			} else {
+				modelVer = DefaultEmbeddingModelVersion
 			}
 		}
 		doc := buildIndexedDoc(e.tokenizer, rev, customVec, modelVer, e.rabitqDim, true)
@@ -291,8 +305,9 @@ func (e *Engine) syncDeltaLocked() int {
 	return added
 }
 
-// FreezeSegment compacts the current mutable delta into a new immutable FrozenSegment,
-// applying the adaptive BinaryFuse8 break-even policy, hybrid PostingContainers, and 128-doc raw block bounds.
+// FreezeSegment compacts the current mutable delta into scope-partitioned immutable FrozenSegments,
+// ensuring zero cross-scope BinaryFuse8 vocabulary leakage while applying the adaptive break-even policy,
+// hybrid PostingContainers, and 128-doc raw block bounds.
 func (e *Engine) FreezeSegment() (SegmentStats, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -302,76 +317,105 @@ func (e *Engine) FreezeSegment() (SegmentStats, error) {
 		return SegmentStats{SegmentID: len(e.segments)}, nil
 	}
 
-	docs := make([]indexedDoc, len(e.delta))
-	copy(docs, e.delta)
-	docByRev := make(map[string]uint64, len(docs))
-	termDocLists := make(map[string][]uint64)
-
-	for i, d := range docs {
-		docID := uint64(i)
-		docByRev[d.revDigest] = docID
-		for _, term := range d.allTerms {
-			termDocLists[term] = append(termDocLists[term], docID)
+	byScope := make(map[string][]indexedDoc)
+	var scopes []string
+	for _, d := range e.delta {
+		if d.rev != nil && e.log != nil && e.log.IsFactPurged(d.rev.Scope, d.rev.FactID) {
+			continue
 		}
+		sc := ""
+		if d.rev != nil {
+			sc = d.rev.Scope
+		}
+		if _, exists := byScope[sc]; !exists {
+			scopes = append(scopes, sc)
+		}
+		byScope[sc] = append(byScope[sc], d)
 	}
+	sort.Strings(scopes)
 
-	terms := make([]string, 0, len(termDocLists))
-	for t := range termDocLists {
-		terms = append(terms, t)
-	}
-	sort.Strings(terms)
-
-	var filter *BinaryFuse8
-	var filterErr error
-	bypassPolicy := !e.filterPolicy.ShouldUseFilter(len(terms))
-	if !bypassPolicy {
-		filter, filterErr = BuildBinaryFuse8(terms)
-	}
-
-	universe := uint64(len(docs))
-	postings := make(map[string]*PostingContainer, len(terms))
 	var st SegmentStats
 	st.SegmentID = len(e.segments)
-	st.DocCount = len(docs)
-	st.TermCount = len(terms)
-	st.FilterBuilt = filter != nil && !bypassPolicy
-	if filter != nil {
-		st.FilterBytes = filter.ByteSize()
-	}
+	var firstFilterErr error
 
-	for _, t := range terms {
-		pc, err := BuildPostingContainer(termDocLists[t], universe, docs, t)
-		if err != nil {
-			return SegmentStats{}, err
+	for _, sc := range scopes {
+		scopeDocs := byScope[sc]
+		if len(scopeDocs) == 0 {
+			continue
 		}
-		postings[t] = pc
-		st.PostingBytes += pc.ByteSize()
-		st.BlockImpactBytes += pc.BlockMetadataBytes()
-		switch pc.Codec() {
-		case CodecInlineSlice:
-			st.InlineTerms++
-		case CodecEliasFano:
-			st.EliasFanoTerms++
-		case CodecDenseBitset:
-			st.DenseBitsetTerms++
+		docs := make([]indexedDoc, len(scopeDocs))
+		copy(docs, scopeDocs)
+		docByRev := make(map[string]uint64, len(docs))
+		termDocLists := make(map[string][]uint64)
+
+		for i, d := range docs {
+			docID := uint64(i)
+			docByRev[d.revDigest] = docID
+			for _, term := range d.allTerms {
+				termDocLists[term] = append(termDocLists[term], docID)
+			}
 		}
+
+		terms := make([]string, 0, len(termDocLists))
+		for t := range termDocLists {
+			terms = append(terms, t)
+		}
+		sort.Strings(terms)
+
+		var filter *BinaryFuse8
+		var filterErr error
+		bypassPolicy := !e.filterPolicy.ShouldUseFilter(len(terms))
+		if !bypassPolicy {
+			filter, filterErr = BuildBinaryFuse8(terms)
+			if filterErr != nil && firstFilterErr == nil {
+				firstFilterErr = filterErr
+			}
+		}
+
+		universe := uint64(len(docs))
+		postings := make(map[string]*PostingContainer, len(terms))
+		st.DocCount += len(docs)
+		st.TermCount += len(terms)
+		if filter != nil && !filter.FallbackAllTrue && !bypassPolicy {
+			st.FilterBuilt = true
+			st.FilterBytes += filter.ByteSize()
+		}
+
+		for _, t := range terms {
+			pc, err := BuildPostingContainer(termDocLists[t], universe, docs, t)
+			if err != nil {
+				return SegmentStats{}, err
+			}
+			postings[t] = pc
+			st.PostingBytes += pc.ByteSize()
+			st.BlockImpactBytes += pc.BlockMetadataBytes()
+			switch pc.Codec() {
+			case CodecInlineSlice:
+				st.InlineTerms++
+			case CodecEliasFano:
+				st.EliasFanoTerms++
+			case CodecDenseBitset:
+				st.DenseBitsetTerms++
+			}
+		}
+
+		seg := &FrozenSegment{
+			ID:                   len(e.segments),
+			Scope:                sc,
+			TokenizerVersion:     e.tokenizer.Version(),
+			Docs:                 docs,
+			DocByRev:             docByRev,
+			Filter:               filter,
+			FilterBypassedPolicy: bypassPolicy,
+			Postings:             postings,
+		}
+		seg.Checksum = seg.computeCRC()
+		e.segments = append(e.segments, seg)
 	}
 
-	seg := &FrozenSegment{
-		ID:                   len(e.segments),
-		TokenizerVersion:     e.tokenizer.Version(),
-		Docs:                 docs,
-		DocByRev:             docByRev,
-		Filter:               filter,
-		FilterBypassedPolicy: bypassPolicy,
-		Postings:             postings,
-	}
-	seg.Checksum = seg.computeCRC()
-
-	e.segments = append(e.segments, seg)
 	e.delta = nil
 	e.statsCache.invalidateAll()
-	return st, filterErr
+	return st, firstFilterErr
 }
 
 // MemoryStats returns current codec memory statistics across frozen segments and delta.
@@ -425,7 +469,7 @@ func (e *Engine) resolveScopedStatsLocked(snap factlog.Snapshot, reqCurrEpoch bo
 		}
 	}
 
-	ivFrom, ivTo := e.log.TransitionFreeValidInterval(snap.ValidAt, snap.KnownSeq)
+	ivFrom, ivTo := e.log.TransitionFreeValidIntervalForScopes(snap.ValidAt, snap.KnownSeq, snap.Scopes)
 	key := buildSnapshotStatsKey(ivFrom, ivTo, snap, reqCurrEpoch, e.log.PurgeGeneration(), len(e.segments), len(e.delta))
 	if !bypassCache && allCRCsValid {
 		if cached, hit := e.statsCache.lookup(key); hit {
@@ -489,11 +533,13 @@ func (e *Engine) resolveScopedStatsLocked(snap factlog.Snapshot, reqCurrEpoch bo
 		if !ok {
 			rev := visibleRevs[i]
 			var customVec []float64
-			modelVer := DefaultEmbeddingModelVersion
+			modelVer := BuiltinProjectionModelVersion
 			if vv, exists := e.versionedVectors[rev.ScopedBundleDigest]; exists && vv.RevDigest == rev.ScopedBundleDigest {
 				customVec = vv.Vector
 				if vv.ModelVersion != "" {
 					modelVer = vv.ModelVersion
+				} else {
+					modelVer = DefaultEmbeddingModelVersion
 				}
 			}
 			visDocs[i] = buildIndexedDoc(e.tokenizer, rev, customVec, modelVer, e.rabitqDim, true)
@@ -528,7 +574,7 @@ func (e *Engine) resolveScopedStatsLocked(snap factlog.Snapshot, reqCurrEpoch bo
 		FallbackScans:    fallbackScans,
 		N:                numVis,
 		AvgLen:           avgLen,
-		Digest:           computeScopedStatsDigest(key, numVis, avgLen),
+		Digest:           computeScopedStatsDigest(key, numVis, avgLen, visibleRevs),
 		dfCache:          make(map[string]int),
 	}
 
@@ -542,6 +588,18 @@ func (e *Engine) resolveScopedStatsLocked(snap factlog.Snapshot, reqCurrEpoch bo
 // using SnapshotStatsCache, adaptive BinaryFuse8 rejection, hybrid postings, Block-Max WAND / MaxScore
 // dynamic upper-bound pruning, and confidence-gated semantic candidate recall + late rescoring.
 func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
+	if req.TopK <= 0 {
+		return SearchResponse{}, ErrInvalidTopK
+	}
+	cfg := DefaultBM25FConfig()
+	if req.Config != nil {
+		cfg = *req.Config
+	}
+	canPruneCfg, cfgErr := validateBM25FConfig(cfg)
+	if cfgErr != nil {
+		return SearchResponse{}, cfgErr
+	}
+
 	e.SyncDelta()
 
 	e.mu.RLock()
@@ -559,8 +617,9 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 	}
 
 	stats, cacheHit := e.resolveScopedStatsLocked(snap, req.AsOf.RequireCurrentEpoch, req.ScopedStatsUnavailable)
-	// Automatic safety rule: disable dynamic upper-bound pruning whenever ScopedStats is unavailable!
-	usePruning := req.TopK > 0 && !req.DisablePruning && !req.ScopedStatsUnavailable
+	// Automatic safety rule: disable dynamic upper-bound pruning whenever ScopedStats is unavailable
+	// or custom BM25F B_k falls outside [0, 1].
+	usePruning := req.TopK > 0 && !req.DisablePruning && !req.ScopedStatsUnavailable && canPruneCfg
 
 	resp := SearchResponse{
 		Snapshot:    snap,
@@ -575,16 +634,53 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 			ScopedStatsCacheHit:  cacheHit,
 			PruningEnabled:       usePruning,
 			SegmentFallbackScans: stats.FallbackScans,
-			DeltaDocsScanned:     len(e.delta),
+			DeltaDocsScanned:     len(stats.DeltaVisOrds),
 		},
 	}
 	if stats.N == 0 || (len(qTerms) == 0 && (req.Rescore == nil || !req.Rescore.Enabled)) {
 		return resp, nil
 	}
 
-	cfg := DefaultBM25FConfig()
-	if req.Config != nil {
-		cfg = *req.Config
+	allowedScopeSet := make(map[string]bool, len(snap.Scopes))
+	for _, sc := range snap.Scopes {
+		allowedScopeSet[sc] = true
+	}
+
+	// Pre-verify BinaryFuse8 integrity and purge hygiene ONCE per visible authorized segment
+	// (avoiding O(|qTerms| * |Filter|) CRC32 recomputation and purged/cross-scope filter oracle leaks).
+	type segFilterMode uint8
+	const (
+		filterModeSkipSegment segFilterMode = iota
+		filterModeBreakEven
+		filterModeVerified
+		filterModeFallback
+	)
+	segFilterModes := make([]segFilterMode, len(e.segments))
+	for sIdx, seg := range e.segments {
+		if !stats.SegValid[sIdx] || stats.SegmentVisCounts[sIdx] == 0 {
+			segFilterModes[sIdx] = filterModeSkipSegment
+			continue
+		}
+		if seg.Scope != "" && !allowedScopeSet[seg.Scope] {
+			segFilterModes[sIdx] = filterModeSkipSegment
+			continue
+		}
+		hasPurged := false
+		if e.log != nil && e.log.PurgeGeneration() > 0 {
+			for i := range seg.Docs {
+				if r := seg.Docs[i].rev; r != nil && e.log.IsFactPurged(r.Scope, r.FactID) {
+					hasPurged = true
+					break
+				}
+			}
+		}
+		if seg.FilterBypassedPolicy {
+			segFilterModes[sIdx] = filterModeBreakEven
+		} else if !hasPurged && seg.Filter != nil && !seg.Filter.FallbackAllTrue && seg.Filter.Verify() == nil {
+			segFilterModes[sIdx] = filterModeVerified
+		} else {
+			segFilterModes[sIdx] = filterModeFallback
+		}
 	}
 
 	// Phase 1: Exact visible union DF & IDF calculation per query term using BinaryFuse8 + Hybrid Postings + Delta.
@@ -600,18 +696,18 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 	for _, term := range qTerms {
 		df := 0
 		for sIdx, seg := range e.segments {
-			if !stats.SegValid[sIdx] || stats.SegmentVisCounts[sIdx] == 0 {
+			switch segFilterModes[sIdx] {
+			case filterModeSkipSegment:
 				continue
-			}
-			if seg.FilterBypassedPolicy {
+			case filterModeBreakEven:
 				resp.Diagnostics.FilterBypassedBreakEven++
-			} else if seg.Filter != nil && !seg.Filter.FallbackAllTrue && seg.Filter.Verify() == nil {
+			case filterModeVerified:
 				if !seg.Filter.MayContain(term) {
 					resp.Diagnostics.FilterNegatives++
 					continue
 				}
 				resp.Diagnostics.FilterPositives++
-			} else {
+			case filterModeFallback:
 				resp.Diagnostics.FilterBypassFallbacks++
 			}
 
@@ -650,9 +746,18 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 		}
 	}
 
-	collectorLimit := req.TopK
-	// If late rescorer may run, keep a wider lexical candidate pool before final top-k cut if needed;
-	// note that when Rescore is nil or HighConfidence holds, collectorLimit == req.TopK preserves 100% BMW pruning!
+	// Clamp collector limit to visible documents so huge TopK (e.g. MaxInt32 or 9e12) never over-allocates,
+	// while always keeping >= min(2, stats.N) candidates so Top-1 vs Top-2 margin is exact even when TopK == 1.
+	collectorLimit := minInt(req.TopK, stats.N)
+	if stats.N >= 2 && collectorLimit < 2 {
+		collectorLimit = 2
+	}
+	if req.Rescore != nil && req.Rescore.Enabled {
+		wide := minInt(maxInt(req.TopK*4, 32), stats.N)
+		if wide > collectorLimit {
+			collectorLimit = wide
+		}
+	}
 	collector := newHitCollector(collectorLimit)
 	evaluatedPostings := 0
 
@@ -673,7 +778,7 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 					continue
 				}
 				termScore := idf * ((cfg.K1 + 1.0) * u) / (cfg.K1 + u)
-				score += int64(math.Round(termScore * scoreFixedScale))
+				score = saturatingAddInt64(score, saturatingFixedScore(termScore))
 				matched = true
 			}
 			if matched {
@@ -737,7 +842,7 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 		prefixMax := make([]int64, len(cursors))
 		runSum := int64(0)
 		for i, c := range cursors {
-			runSum += c.maxTermScore
+			runSum = saturatingAddInt64(runSum, c.maxTermScore)
 			prefixMax[i] = runSum
 		}
 
@@ -789,13 +894,13 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 				var fullBlockUpper int64
 				for _, c := range cursors {
 					if !c.exhausted && c.currDoc <= blockEnd && candBlock < len(c.blockMax) {
-						fullBlockUpper += c.blockMax[candBlock]
+						fullBlockUpper = saturatingAddInt64(fullBlockUpper, c.blockMax[candBlock])
 					}
 				}
 				if fullBlockUpper < theta {
 					nextBlockStart := uint64(candBlock+1) << blockMaxDocShift
 					resp.Diagnostics.SkippedBlocks++
-					resp.Diagnostics.SkippedDocs++
+					resp.Diagnostics.SkippedDocs += countSetBitsInRange(visMask, candDoc, blockEnd)
 					for i := nonEss; i < len(cursors); i++ {
 						if !cursors[i].exhausted && cursors[i].currDoc <= blockEnd {
 							cursors[i].advanceTo(nextBlockStart)
@@ -807,12 +912,12 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 				var candDocUpper int64
 				for i := 0; i < nonEss; i++ {
 					if !cursors[i].exhausted && candBlock < len(cursors[i].blockMax) {
-						candDocUpper += cursors[i].blockMax[candBlock]
+						candDocUpper = saturatingAddInt64(candDocUpper, cursors[i].blockMax[candBlock])
 					}
 				}
 				for i := nonEss; i < len(cursors); i++ {
 					if !cursors[i].exhausted && cursors[i].currDoc == candDoc && candBlock < len(cursors[i].blockMax) {
-						candDocUpper += cursors[i].blockMax[candBlock]
+						candDocUpper = saturatingAddInt64(candDocUpper, cursors[i].blockMax[candBlock])
 					}
 				}
 				if candDocUpper < theta {
@@ -837,7 +942,7 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 					u := computeBM25FPseudoTF(d, c.term, stats.AvgLen, cfg)
 					if u > 0 {
 						ts := c.idf * ((cfg.K1 + 1.0) * u) / (cfg.K1 + u)
-						exactScore += int64(math.Round(ts * scoreFixedScale))
+						exactScore = saturatingAddInt64(exactScore, saturatingFixedScore(ts))
 					}
 					c.advanceTo(candDoc + 1)
 				}
@@ -852,12 +957,12 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 					if candBlock < len(cursors[j].blockMax) {
 						bm = cursors[j].blockMax[candBlock]
 					}
-					acc += bm
+					acc = saturatingAddInt64(acc, bm)
 					nonEssPrefixBlock[j] = acc
 				}
 
 				for j := nonEss - 1; j >= 0; j-- {
-					if usePruning && theta > 0 && exactScore+nonEssPrefixBlock[j] < theta {
+					if usePruning && theta > 0 && saturatingAddInt64(exactScore, nonEssPrefixBlock[j]) < theta {
 						prunedMidDoc = true
 						break
 					}
@@ -918,7 +1023,7 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 		builtinAdapter := &builtinRaBitQAdapter{
 			dim:       e.rabitqDim,
 			tokenizer: e.tokenizer,
-			lookupDoc: func(revDigest string) (*indexedDoc, VersionedVector, bool) {
+			lookupDoc: func(revDigest string, hasExplicitQueryVec bool) (*indexedDoc, VersionedVector, bool) {
 				ord, ok := stats.VisIndexByRev[revDigest]
 				if !ok {
 					return nil, VersionedVector{}, false
@@ -926,6 +1031,10 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 				d := &stats.VisDocs[ord]
 				if vv, hasExplicit := e.versionedVectors[revDigest]; hasExplicit {
 					return d, vv, true
+				}
+				if hasExplicitQueryVec {
+					// Do not compare an external embedding query vector against an internal text n-gram hash signature.
+					return d, VersionedVector{}, false
 				}
 				return d, VersionedVector{
 					RevDigest:    d.revDigest,
@@ -1017,9 +1126,98 @@ func (e *Engine) Search(req SearchRequest) (SearchResponse, error) {
 		conf.RescorerTriggered = true
 	}
 
+	if len(hits) > req.TopK {
+		hits = hits[:req.TopK]
+	}
 	resp.Hits = hits
 	resp.Confidence = conf
 	return resp, nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func validateBM25FConfig(cfg BM25FConfig) (canPrune bool, err error) {
+	if math.IsNaN(cfg.K1) || math.IsInf(cfg.K1, 0) || cfg.K1 < 0 {
+		return false, ErrInvalidBM25FConfig
+	}
+	canPrune = true
+	for k := 0; k < numBM25FFields; k++ {
+		if math.IsNaN(cfg.Weights[k]) || math.IsInf(cfg.Weights[k], 0) || cfg.Weights[k] < 0 {
+			return false, ErrInvalidBM25FConfig
+		}
+		if math.IsNaN(cfg.B[k]) || math.IsInf(cfg.B[k], 0) {
+			return false, ErrInvalidBM25FConfig
+		}
+		if cfg.B[k] < 0 || cfg.B[k] > 1.0 {
+			canPrune = false
+		}
+	}
+	return canPrune, nil
+}
+
+func saturatingFixedScore(val float64) int64 {
+	if math.IsNaN(val) || val <= 0 {
+		return 0
+	}
+	scaled := math.Round(val * scoreFixedScale)
+	const maxSafe = float64(math.MaxInt64 - 1024)
+	if math.IsInf(scaled, 1) || scaled >= maxSafe {
+		return math.MaxInt64 - 1024
+	}
+	return int64(scaled)
+}
+
+func saturatingFixedUpperBound(val float64) int64 {
+	if math.IsNaN(val) || val <= 0 {
+		return 0
+	}
+	scaled := math.Ceil(val * scoreFixedScale)
+	const maxSafe = float64(math.MaxInt64 - 1024)
+	if math.IsInf(scaled, 1) || scaled >= maxSafe {
+		return math.MaxInt64 - 512
+	}
+	return int64(scaled) + 2
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func countSetBitsInRange(mask []uint64, lo, hi uint64) int {
+	if lo > hi || len(mask) == 0 {
+		return 0
+	}
+	cnt := 0
+	startW := int(lo >> 6)
+	endW := int(hi >> 6)
+	if startW >= len(mask) {
+		return 0
+	}
+	if endW >= len(mask) {
+		endW = len(mask) - 1
+	}
+	for wIdx := startW; wIdx <= endW; wIdx++ {
+		w := mask[wIdx]
+		if wIdx == startW {
+			w &= ^uint64(0) << (lo & 63)
+		}
+		if wIdx == endW && (hi&63) < 63 {
+			w &= (uint64(1) << ((hi & 63) + 1)) - 1
+		}
+		cnt += bits.OnesCount64(w)
+	}
+	return cnt
 }
 
 func maxInt(a, b int) int {
@@ -1083,7 +1281,7 @@ func computeExactBlockUpperBounds(
 			continue
 		}
 		rawUpper := idf * ((cfg.K1 + 1.0) * uUpper) / (cfg.K1 + uUpper)
-		ub := int64(math.Ceil(rawUpper*scoreFixedScale)) + 2
+		ub := saturatingFixedUpperBound(rawUpper)
 		blockMax[bIdx] = ub
 		if ub > maxTerm {
 			maxTerm = ub
@@ -1096,6 +1294,17 @@ func computeExactBlockUpperBounds(
 // re-tokenizes only the visible revisions on the fly, and computes exhaustive multi-field BM25F
 // without consulting any frozen segments, SnapshotStatsCache, filters, hybrid postings, or pruning bounds.
 func (e *Engine) BruteForceSearch(req SearchRequest) (SearchResponse, error) {
+	if req.TopK <= 0 {
+		return SearchResponse{}, ErrInvalidTopK
+	}
+	cfg := DefaultBM25FConfig()
+	if req.Config != nil {
+		cfg = *req.Config
+	}
+	if _, cfgErr := validateBM25FConfig(cfg); cfgErr != nil {
+		return SearchResponse{}, cfgErr
+	}
+
 	snap, err := e.log.AsOf(req.AsOf)
 	if err != nil {
 		return SearchResponse{}, err
@@ -1121,16 +1330,11 @@ func (e *Engine) BruteForceSearch(req SearchRequest) (SearchResponse, error) {
 		return resp, nil
 	}
 
-	cfg := DefaultBM25FConfig()
-	if req.Config != nil {
-		cfg = *req.Config
-	}
-
 	numVis := len(visibleRevs)
 	docs := make([]indexedDoc, numVis)
 	docByRev := make(map[string]*indexedDoc, numVis)
 	for i, r := range visibleRevs {
-		docs[i] = buildIndexedDoc(e.tokenizer, r, nil, DefaultEmbeddingModelVersion, e.rabitqDim, false)
+		docs[i] = buildIndexedDoc(e.tokenizer, r, nil, BuiltinProjectionModelVersion, e.rabitqDim, false)
 		docByRev[r.ScopedBundleDigest] = &docs[i]
 	}
 
@@ -1164,17 +1368,25 @@ func (e *Engine) BruteForceSearch(req SearchRequest) (SearchResponse, error) {
 				continue
 			}
 			termScore := idf * ((cfg.K1 + 1.0) * u) / (cfg.K1 + u)
-			scoresFixed[i] += int64(math.Round(termScore * scoreFixedScale))
+			scoresFixed[i] = saturatingAddInt64(scoresFixed[i], saturatingFixedScore(termScore))
 			hasMatch[i] = true
 		}
 	}
 
 	resp.Diagnostics.EvaluatedDocs = numVis
-	resp.Hits = rankHits(visibleRevs, scoresFixed, hasMatch, req.TopK)
-	resp.Confidence = computeLexicalConfidence(resp.Hits, qTerms, func(revDigest string) (*indexedDoc, bool) {
+	rankLimit := minInt(req.TopK, numVis)
+	if numVis >= 2 && rankLimit < 2 {
+		rankLimit = 2
+	}
+	wideHits := rankHits(visibleRevs, scoresFixed, hasMatch, rankLimit)
+	resp.Confidence = computeLexicalConfidence(wideHits, qTerms, func(revDigest string) (*indexedDoc, bool) {
 		d, ok := docByRev[revDigest]
 		return d, ok
 	}, confThreshold)
+	if len(wideHits) > req.TopK {
+		wideHits = wideHits[:req.TopK]
+	}
+	resp.Hits = wideHits
 	return resp, nil
 }
 
@@ -1281,6 +1493,9 @@ func newHitCollector(topK int) *hitCollector {
 	capHint := 32
 	if topK > 0 {
 		capHint = topK
+		if capHint > 1024 {
+			capHint = 1024
+		}
 	}
 	return &hitCollector{
 		topK: topK,

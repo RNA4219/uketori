@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -311,7 +312,21 @@ func runBitemporalBench() (BitemporalBenchReport, error) {
 }
 
 func runReceiptMutationMatrixBench() (ReceiptBenchReport, error) {
-	tok := render.NewByteEstimator()
+	benchHMACKey := []byte("uketori-bench-hmac-secret-key32!")
+	tok := render.NewMergePairTokenizer("bench-exact-matrix-v1", []string{
+		"For entity ",
+		"attribute ",
+		" has polarity=",
+		"affirmative",
+		"negative",
+		", value=",
+		", unit=",
+		", exception=",
+		", provenance=",
+		"[Evidence]\n",
+		"[Notice] Partial window active.\n",
+		"- Fact ",
+	})
 	renderer := render.NewRenderer(tok)
 
 	candidates := []render.AtomicFactGroup{
@@ -392,6 +407,11 @@ func runReceiptMutationMatrixBench() (ReceiptBenchReport, error) {
 							}
 							rendered, err := renderer.Render(rReq)
 							if err != nil {
+								if errors.Is(err, render.ErrInsufficientBudget) {
+									// Fail-closed at render (e.g., budget=0 cannot hold AlwaysIncludeNotice): 0 facts delivered!
+									earlyCommitViolations++
+									continue
+								}
 								return ReceiptBenchReport{}, err
 							}
 
@@ -405,6 +425,9 @@ func runReceiptMutationMatrixBench() (ReceiptBenchReport, error) {
 							}
 
 							store := receipt.NewMemoryStore()
+							if err := store.SetAttestationKey(benchHMACKey); err != nil {
+								return ReceiptBenchReport{}, err
+							}
 							prepRec, err := store.Prepare(receipt.PrepareRequest{
 								RequestID:       reqID,
 								Attempt:         1,
@@ -424,31 +447,57 @@ func runReceiptMutationMatrixBench() (ReceiptBenchReport, error) {
 							}
 
 							if ackMode != "lost" {
-								accDigest := prepRec.Manifest.CompleteTokenDigest
-								if !digestOK {
-									accDigest = "tampered_digest_0000"
-								}
-								ack := receipt.AdmissionAck{
-									RequestID:           reqID,
-									Attempt:             1,
-									AcceptedTokenDigest: accDigest,
-									PermissionEpoch:     1,
-									ContextEpoch:        1,
-									ConsumerVerified:    verifiedConsumer,
-								}
-								_, _ = store.RecordAdmission(ack)
-								if ackMode == "duplicate" {
-									dupRec, dupErr := store.RecordAdmission(ack)
-									if verifiedConsumer && digestOK && epochOK {
-										if dupErr != nil || dupRec.DuplicateAckCount != 1 {
-											dupAckOK = false
+								if verifiedConsumer {
+									attTokens := append([]uint32(nil), rendered.Tokenization.IDs...)
+									if !digestOK {
+										attTokens = append(attTokens, 999999)
+									}
+									att, aErr := receipt.NewSignedInEngineAttestation(
+										benchHMACKey,
+										"bench-in-engine-v1",
+										tok.Capabilities().ID,
+										reqID,
+										1,
+										attTokens,
+										len(rendered.FinalPrompt),
+										!digestOK,
+										1,
+										1,
+									)
+									if aErr != nil {
+										return ReceiptBenchReport{}, aErr
+									}
+									_, _ = store.RecordAdmissionWithAttestation(att)
+									if ackMode == "duplicate" {
+										dupRec, dupErr := store.RecordAdmissionWithAttestation(att)
+										if digestOK && epochOK {
+											if dupErr != nil || dupRec.DuplicateAckCount != 1 {
+												dupAckOK = false
+											}
 										}
+									}
+								} else {
+									accDigest := prepRec.Manifest.CompleteTokenDigest
+									if !digestOK {
+										accDigest = "tampered_digest_0000"
+									}
+									ack := receipt.AdmissionAck{
+										RequestID:           reqID,
+										Attempt:             1,
+										AcceptedTokenDigest: accDigest,
+										PermissionEpoch:     1,
+										ContextEpoch:        1,
+										ConsumerVerified:    false,
+									}
+									_, _ = store.RecordAdmission(ack)
+									if ackMode == "duplicate" {
+										_, _ = store.RecordAdmission(ack)
 									}
 								}
 							}
 
 							finalRec, _ := store.Get(reqID, 1)
-							if !verifiedConsumer && ackMode != "lost" && epochOK {
+							if !verifiedConsumer && ackMode != "lost" && epochOK && digestOK {
 								if finalRec.State != receipt.StateUnverifiedSent || len(finalRec.AdmittedFacts) != 0 {
 									unverifiedZeroOK = false
 								}
@@ -500,15 +549,22 @@ func runReceiptMutationMatrixBench() (ReceiptBenchReport, error) {
 		return ReceiptBenchReport{}, err
 	}
 	eqStore := receipt.NewMemoryStore()
+	if err := eqStore.SetAttestationKey(benchHMACKey); err != nil {
+		return ReceiptBenchReport{}, err
+	}
 	if _, err := eqStore.Prepare(receipt.PrepareRequest{
 		RequestID: "eq-len-mut", Attempt: 1, Scope: "prod", PermissionEpoch: 1, ContextEpoch: 1, Rendered: eqRendered,
 	}); err != nil {
 		return ReceiptBenchReport{}, err
 	}
-	mutConsumer := adapter.NewInEngineVerifyingConsumer("bench-in-engine", exactTok, 4096)
+	mutConsumer, err := adapter.NewInEngineVerifyingConsumerWithKey("bench-in-engine", exactTok, 4096, benchHMACKey)
+	if err != nil {
+		return ReceiptBenchReport{}, err
+	}
 	mutConsumer.MutateAcceptedTokensHook = func(ids []uint32) []uint32 {
-		ids[len(ids)/2] ^= 0x3FF
-		return ids
+		cp := append([]uint32(nil), ids...)
+		cp[len(cp)/2] ^= 0x3FF
+		return cp
 	}
 	mutOut, err := mutConsumer.Dispatch(context.Background(), adapter.DispatchRequest{
 		RequestID: "eq-len-mut", Attempt: 1, FinalPrompt: eqRendered.FinalPrompt,
@@ -518,7 +574,22 @@ func runReceiptMutationMatrixBench() (ReceiptBenchReport, error) {
 		return ReceiptBenchReport{}, err
 	}
 	mutRec, mutErr := eqStore.RecordAdmissionWithAttestation(mutOut.Attestation)
-	eqLenRejected := mutErr != nil && mutRec != nil && mutRec.State == receipt.StateInvalidated && len(mutRec.AdmittedFacts) == 0
+	// Also verify offline L0_ESTIMATED manifest cannot promote to L3_ADMITTED.
+	l0Rendered, err := render.NewRenderer(render.NewByteEstimator()).Render(render.RenderRequest{
+		SystemPrompt: "S", UserQuery: "Q", Format: render.FormatProse,
+		Budget: render.FullBudget(0), Groups: candidates[:1],
+	})
+	if err != nil {
+		return ReceiptBenchReport{}, err
+	}
+	if _, err := eqStore.Prepare(receipt.PrepareRequest{
+		RequestID: "l0-no-promote", Attempt: 1, Scope: "prod", PermissionEpoch: 1, ContextEpoch: 1, Rendered: l0Rendered,
+	}); err != nil {
+		return ReceiptBenchReport{}, err
+	}
+	l0Att, _ := receipt.NewSignedInEngineAttestation(benchHMACKey, "bench-in-engine", l0Rendered.Tokenization.TokenizerID, "l0-no-promote", 1, l0Rendered.Tokenization.IDs, len(l0Rendered.FinalPrompt), false, 1, 1)
+	_, l0Err := eqStore.RecordAdmissionWithAttestation(l0Att)
+	eqLenRejected := mutErr != nil && mutRec != nil && mutRec.State == receipt.StateInvalidated && len(mutRec.AdmittedFacts) == 0 && l0Err != nil
 
 	notice64Vs160OK := notice64Count == 1 && notice160Count == 2
 	passed := totalStates >= 200 &&
@@ -581,8 +652,12 @@ func runStaleCorpusAndEpochBench() (StaleEpochBenchReport, error) {
 	defer lg.Close()
 
 	eng := index.NewEngine(lg)
+	epochHMACKey := []byte("uketori-epoch-bench-hmac-key-32!")
+	exactEpochTok := render.NewMergePairTokenizer("epoch-exact-tok", nil)
 	recStore := receipt.NewMemoryStore()
-	renderer := render.NewRenderer(render.NewByteEstimator())
+	_ = recStore.SetAttestationKey(epochHMACKey)
+	recStore.BindPermissionEpochSource(lg.ScopeEpoch)
+	renderer := render.NewRenderer(exactEpochTok)
 
 	// stale_corpus_dict_baseline populates corpusDict[factID] ONLY on first write (ignoring subsequent revisions of the same ID).
 	staleCorpusDictBaseline := make(map[string]string)
@@ -693,17 +768,29 @@ func runStaleCorpusAndEpochBench() (StaleEpochBenchReport, error) {
 	if err != nil {
 		return StaleEpochBenchReport{}, err
 	}
-	_, _ = recStore.RevokeScopeEpoch("tenant:alpha", newEp)
+	if _, err := recStore.RevokeScopeEpoch("tenant:alpha", newEp); err != nil {
+		return StaleEpochBenchReport{}, err
+	}
 
-	admAfterRot, admErr := recStore.RecordAdmission(receipt.AdmissionAck{
-		RequestID:           "epoch-rot-req",
-		Attempt:             1,
-		AcceptedTokenDigest: prep.Manifest.CompleteTokenDigest,
-		PermissionEpoch:     1,
-		ContextEpoch:        1,
-		ConsumerVerified:    true,
-	})
+	rotAtt, err := receipt.NewSignedInEngineAttestation(
+		epochHMACKey, "epoch-consumer", exactEpochTok.Capabilities().ID,
+		"epoch-rot-req", 1, rendered.Tokenization.IDs, prep.Manifest.PayloadByteLen, false, 1, 1,
+	)
+	if err != nil {
+		return StaleEpochBenchReport{}, err
+	}
+	admAfterRot, admErr := recStore.RecordAdmissionWithAttestation(rotAtt)
 	if admErr == nil || (admAfterRot != nil && admAfterRot.State == receipt.StateAdmitted) {
+		uketoriRevokedAdmissions++
+	}
+	// Verify RequireCurrentEpoch filters out stale-epoch revisions after rotation.
+	strictSnap, err := lg.AsOf(factlog.AsOfQuery{
+		ValidAt:             50,
+		LatestKnown:         true,
+		Scopes:              []string{"tenant:alpha"},
+		RequireCurrentEpoch: true,
+	})
+	if err != nil || len(strictSnap.ResolvedRevisions()) != 0 {
 		uketoriRevokedAdmissions++
 	}
 
@@ -755,7 +842,7 @@ func runIndexParityBench() (IndexBenchReport, error) {
 		}
 	}
 
-	// 2. BinaryFuse8 FPR check on 15,000 keys + 30,000 non-member probes
+	// 2. BinaryFuse8 100% member true-positive check + FPR check on 15,000 keys + 30,000 non-member probes
 	bfKeys := make([]string, 15000)
 	for i := range bfKeys {
 		bfKeys[i] = fmt.Sprintf("vocab_term_%06d", i)
@@ -763,6 +850,12 @@ func runIndexParityBench() (IndexBenchReport, error) {
 	bf, err := index.BuildBinaryFuse8(bfKeys)
 	if err != nil {
 		return IndexBenchReport{}, err
+	}
+	bfFalseNegatives := 0
+	for _, k := range bfKeys {
+		if !bf.MayContain(k) {
+			bfFalseNegatives++
+		}
 	}
 	fpHits := 0
 	const bfProbes = 30000
@@ -780,26 +873,44 @@ func runIndexParityBench() (IndexBenchReport, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 
+	cleanDir, err := os.MkdirTemp("", "uketori-bench-index-clean-*")
+	if err != nil {
+		return IndexBenchReport{}, err
+	}
+	defer os.RemoveAll(cleanDir)
+
 	lg, err := factlog.Open(tmpDir)
 	if err != nil {
 		return IndexBenchReport{}, err
 	}
 	defer lg.Close()
 
+	lgClean, err := factlog.Open(cleanDir)
+	if err != nil {
+		return IndexBenchReport{}, err
+	}
+	defer lgClean.Close()
+
 	eng := index.NewEngine(lg)
 
-	// Ingest 800 revisions across 2 frozen segments (360 each) + 80 live mutable delta docs,
-	// plus 100 out-of-scope secret tenant docs sharing query keywords!
+	// Ingest 960 revisions across 2 frozen segments (440 each, >4096 unique terms in Segment 0 so BinaryFuse8 builds!)
+	// + 80 live mutable delta docs, plus out-of-scope secret tenant docs sharing query keywords!
 	totalCorpus := 0
 	for batch := 0; batch < 3; batch++ {
-		count := 360
+		count := 440
 		if batch == 2 {
 			count = 80 // left in mutable delta!
 		}
 		evs := make([]factlog.FactEvent, 0, count+40)
+		cleanEvs := make([]factlog.FactEvent, 0, count)
 		for i := 0; i < count; i++ {
-			id := batch*400 + i
+			id := batch*500 + i
 			val := fmt.Sprintf("cluster_metric_%d common_fabric", id%29)
+			if batch == 0 {
+				// Inject >= 4,400 distinct vocabulary tokens in Segment 0 to actively engage BinaryFuse8 (>= 4,096).
+				val += fmt.Sprintf(" seg0tok_%d_a seg0tok_%d_b seg0tok_%d_c seg0tok_%d_d seg0tok_%d_e seg0tok_%d_f seg0tok_%d_g seg0tok_%d_h seg0tok_%d_i",
+					i, i, i, i, i, i, i, i, i)
+			}
 			if id%14 == 0 {
 				val += " camelCaseRouter 東京ゲートウェイ"
 			}
@@ -809,7 +920,7 @@ func runIndexParityBench() (IndexBenchReport, error) {
 			if id%3 == 0 {
 				val += " filler_one filler_two filler_three filler_four"
 			}
-			evs = append(evs, factlog.FactEvent{
+			ev := factlog.FactEvent{
 				FactID:    fmt.Sprintf("f-%04d", id),
 				Op:        factlog.OpAssert,
 				Entity:    fmt.Sprintf("srv_%04d", id),
@@ -820,10 +931,12 @@ func runIndexParityBench() (IndexBenchReport, error) {
 				Scope:     "tenant:bench",
 				ValidFrom: 0,
 				ValidTo:   100,
-			})
+			}
+			evs = append(evs, ev)
+			cleanEvs = append(cleanEvs, ev)
 			totalCorpus++
 		}
-		// Add out-of-scope secret records sharing the exact query terms to verify 0 df leakage.
+		// Add out-of-scope secret records sharing the exact query terms to verify 0 df leakage against clean single-tenant log.
 		for s := 0; s < 35; s++ {
 			evs = append(evs, factlog.FactEvent{
 				FactID:    fmt.Sprintf("sec-%d-%d", batch, s),
@@ -841,12 +954,16 @@ func runIndexParityBench() (IndexBenchReport, error) {
 		if _, err := lg.Ingest(factlog.IngestRequest{Events: evs}); err != nil {
 			return IndexBenchReport{}, err
 		}
+		if _, err := lgClean.Ingest(factlog.IngestRequest{Events: cleanEvs}); err != nil {
+			return IndexBenchReport{}, err
+		}
 		if batch < 2 {
 			if _, err := eng.FreezeSegment(); err != nil {
 				return IndexBenchReport{}, err
 			}
 		}
 	}
+	engClean := index.NewEngine(lgClean)
 
 	queries := []string{
 		"rare_kernel_panic_v3 common_fabric",
@@ -904,11 +1021,22 @@ func runIndexParityBench() (IndexBenchReport, error) {
 			if err != nil {
 				return IndexBenchReport{}, err
 			}
+			cleanBrute, err := engClean.BruteForceSearch(index.SearchRequest{
+				Query: q,
+				AsOf:  factlog.AsOfQuery{ValidAt: 50, LatestKnown: true, Scopes: []string{"tenant:bench"}},
+				TopK:  topK,
+			})
+			if err != nil {
+				return IndexBenchReport{}, err
+			}
 			acc := accelResults[idx]
 			idx++
 			if len(acc.Hits) != len(brute.Hits) {
 				discrepancies++
 				continue
+			}
+			if len(acc.Hits) != len(cleanBrute.Hits) {
+				leakDiscrepancy++
 			}
 			for i := range acc.Hits {
 				if acc.Hits[i].FactID != brute.Hits[i].FactID ||
@@ -916,6 +1044,9 @@ func runIndexParityBench() (IndexBenchReport, error) {
 					acc.Hits[i].ScoreFixed != brute.Hits[i].ScoreFixed {
 					discrepancies++
 					break
+				}
+				if i < len(cleanBrute.Hits) && (acc.Hits[i].FactID != cleanBrute.Hits[i].FactID || acc.Hits[i].ScoreFixed != cleanBrute.Hits[i].ScoreFixed) {
+					leakDiscrepancy++
 				}
 			}
 		}
@@ -951,12 +1082,14 @@ func runIndexParityBench() (IndexBenchReport, error) {
 
 	passed := efRoundtrips == 1022 &&
 		efFailures == 0 &&
+		bfFalseNegatives == 0 &&
 		fpr < 0.01 &&
 		discrepancies == 0 &&
 		leakDiscrepancy == 0 &&
 		skippedDocs > 0 &&
 		skippedPostings > 0 &&
 		confGateOK &&
+		memStats.FilterBytes > 0 &&
 		memStats.InlineTerms > 0 &&
 		memStats.EliasFanoTerms > 0 &&
 		memStats.DenseBitsetTerms > 0
@@ -1054,6 +1187,16 @@ func runRendererCrossoverBench() (RendererBenchReport, error) {
 	if err != nil {
 		return RendererBenchReport{}, err
 	}
+	res3, err := renderer.Render(render.RenderRequest{
+		SystemPrompt: "S",
+		UserQuery:    "Q",
+		Format:       render.FormatAdaptive,
+		Budget:       render.FullBudget(0),
+		Groups:       groups[:3],
+	})
+	if err != nil {
+		return RendererBenchReport{}, err
+	}
 	res20, err := renderer.Render(render.RenderRequest{
 		SystemPrompt: "S",
 		UserQuery:    "Q",
@@ -1065,7 +1208,9 @@ func runRendererCrossoverBench() (RendererBenchReport, error) {
 		return RendererBenchReport{}, err
 	}
 
-	crossoverOK := res1.ChosenFormat == render.FormatProse && res20.ChosenFormat == render.FormatTSV
+	crossoverOK := res1.ChosenFormat == render.FormatProse &&
+		res3.ChosenFormat == render.FormatFactDSL &&
+		res20.ChosenFormat == render.FormatTSV
 	passed := len(outcomes) == 11 &&
 		budget0Added == 0 &&
 		overruns == 0 &&
@@ -1128,10 +1273,13 @@ func runMultiTurnL4ContextBench() (MultiTurnContextBenchReport, error) {
 	gA := render.GroupFromRevision(ing.Revisions[0], true)
 	gB := render.GroupFromRevision(ing.Revisions[1], false)
 
+	l4HMACKey := []byte("uketori-l4-bench-hmac-secret-32!")
 	tok := render.NewMergePairTokenizer("l4-bench-tok", nil)
 	renderer := render.NewRenderer(tok)
 	store := receipt.NewMemoryStore()
+	_ = store.SetAttestationKey(l4HMACKey)
 	store.BindPermissionEpochSource(lg.ScopeEpoch)
+	store.BindFactPurgeChecker(lg.IsFactPurged)
 
 	// Turn 1 admits A; Turn 2 admits B.
 	t1Res, err := renderer.Render(render.RenderRequest{
@@ -1142,7 +1290,11 @@ func runMultiTurnL4ContextBench() (MultiTurnContextBenchReport, error) {
 		return MultiTurnContextBenchReport{}, err
 	}
 	_, _ = store.Prepare(receipt.PrepareRequest{RequestID: "t1", Attempt: 1, Scope: "prod", PermissionEpoch: 1, ContextEpoch: 1, ModelID: "m1", Rendered: t1Res})
-	t1Rec, err := store.RecordAdmissionWithAttestation(receipt.NewInEngineAttestation("in-eng", tok.Capabilities().ID, "t1", 1, t1Res.Tokenization.IDs, len(t1Res.FinalPrompt), false, 1, 1))
+	t1Att, err := receipt.NewSignedInEngineAttestation(l4HMACKey, "in-eng", tok.Capabilities().ID, "t1", 1, t1Res.Tokenization.IDs, len(t1Res.FinalPrompt), false, 1, 1)
+	if err != nil {
+		return MultiTurnContextBenchReport{}, err
+	}
+	t1Rec, err := store.RecordAdmissionWithAttestation(t1Att)
 	if err != nil {
 		return MultiTurnContextBenchReport{}, err
 	}
@@ -1155,7 +1307,11 @@ func runMultiTurnL4ContextBench() (MultiTurnContextBenchReport, error) {
 		return MultiTurnContextBenchReport{}, err
 	}
 	_, _ = store.Prepare(receipt.PrepareRequest{RequestID: "t2", Attempt: 1, Scope: "prod", PermissionEpoch: 1, ContextEpoch: 1, ModelID: "m1", Rendered: t2Res})
-	t2Rec, err := store.RecordAdmissionWithAttestation(receipt.NewInEngineAttestation("in-eng", tok.Capabilities().ID, "t2", 1, t2Res.Tokenization.IDs, len(t2Res.FinalPrompt), false, 1, 1))
+	t2Att, err := receipt.NewSignedInEngineAttestation(l4HMACKey, "in-eng", tok.Capabilities().ID, "t2", 1, t2Res.Tokenization.IDs, len(t2Res.FinalPrompt), false, 1, 1)
+	if err != nil {
+		return MultiTurnContextBenchReport{}, err
+	}
+	t2Rec, err := store.RecordAdmissionWithAttestation(t2Att)
 	if err != nil {
 		return MultiTurnContextBenchReport{}, err
 	}
@@ -1166,6 +1322,22 @@ func runMultiTurnL4ContextBench() (MultiTurnContextBenchReport, error) {
 	uketoriViolations := 0
 	baselineViolations := 0
 	scenarios := 0
+
+	// Scenario 0 (Positive L4_CONTEXT_PRESENT proof): Turn 1 survives post-addition window -> valid omission (0 re-supplied groups)!
+	scenarios++
+	win0 := receipt.NewConversationWindow("s0", "prod", "m1", "tmpl1", t1Res.TotalTokens*3)
+	win0.AppendAdmittedTurn(1, t1Rec, t1Res.FinalPrompt, t1Res.Tokenization.IDs)
+	win0.AppendAdmittedTurn(2, t2Rec, t2Res.FinalPrompt, t2Res.Tokenization.IDs)
+	s0Res, s0Proofs, err := receipt.PlanTurnEvidenceWithL4Context(store, lg, renderer, 50, win0, render.RenderRequest{
+		SystemPrompt: "S", UserQuery: "Short?", Format: render.FormatProse, Budget: render.FullBudget(0),
+	}, []render.AtomicFactGroup{gA})
+	if err != nil {
+		return MultiTurnContextBenchReport{}, err
+	}
+	posL4OK := len(s0Proofs) == 1 && s0Proofs[0].Present && s0Proofs[0].Assurance == receipt.L4_CONTEXT_PRESENT && len(s0Res.AdmittedGroups) == 0
+	if !posL4OK {
+		uketoriViolations++
+	}
 
 	// Scenario 1: Post-addition sliding-window overflow on Turn 3 (fact-A evicted by long Turn 3 query).
 	scenarios++
@@ -1236,7 +1408,7 @@ func runMultiTurnL4ContextBench() (MultiTurnContextBenchReport, error) {
 		baselineViolations++
 	}
 
-	passed := uketoriViolations == 0 && baselineViolations == 3 && postAddCaught && sumCaught
+	passed := uketoriViolations == 0 && baselineViolations == 3 && posL4OK && postAddCaught && sumCaught
 	return MultiTurnContextBenchReport{
 		ScenariosEvaluated:                      scenarios,
 		UketoriOmittedDroppedEvidenceViolations: uketoriViolations,
@@ -1321,7 +1493,13 @@ func runClosureSelectionBench() (ClosureSelectionBenchReport, error) {
 		SystemPrompt: "S", UserQuery: "Q", Format: render.FormatProse,
 		Budget: render.TokensBudget(fullACD.AddedEvidenceTokens),
 	}, cands[:4], nil)
-	bpeOK := err == nil && len(bpeSel.SelectedCandidates) == 3
+	var bpeIDs []string
+	if err == nil {
+		for _, sc := range bpeSel.SelectedCandidates {
+			bpeIDs = append(bpeIDs, sc.Group.FactID)
+		}
+	}
+	bpeOK := err == nil && strings.Join(bpeIDs, ",") == "A,C,D"
 
 	passed := strings.Join(ukIDs, ",") == "A,C,D" &&
 		selRes.Rendered.AddedEvidenceTokens == 85 &&
@@ -1420,11 +1598,22 @@ func runFilterBreakEvenBench() (FilterBreakEvenBenchReport, error) {
 		}
 	}
 	boot := planner.SessionPairedBootstrap(sessions, 1000, 0x20261218, 0.05, 0.01)
+	badSessions := make([]planner.SessionTrial, 24)
+	for i := range badSessions {
+		badSessions[i] = planner.SessionTrial{
+			SessionID:    fmt.Sprintf("bench-bad-sess-%02d", i),
+			BaseEnergies: []float64{12.0, 12.0},
+			BaseCorrects: []bool{true, true},
+			CandEnergies: []float64{22.0, 22.0},
+			CandCorrects: []bool{true, false},
+		}
+	}
+	badBoot := planner.SessionPairedBootstrap(badSessions, 1000, 0x20261218, 0.05, 0.01)
 
 	b1k := !scales[0].PolicyUsesFuse8
 	b10k := scales[1].PolicyUsesFuse8 && scales[1].MeasuredFPR < 0.01
 	b100k := scales[2].PolicyUsesFuse8 && scales[2].MeasuredFPR < 0.01
-	passed := b1k && b10k && b100k && boot.AdoptEnergyPlan
+	passed := b1k && b10k && b100k && boot.AdoptEnergyPlan && !badBoot.AdoptEnergyPlan
 
 	return FilterBreakEvenBenchReport{
 		Scales:                scales,

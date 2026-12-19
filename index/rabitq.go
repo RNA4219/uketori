@@ -12,9 +12,11 @@ import (
 const (
 	// DefaultRaBitQDim is the default 1-bit quantized projection dimensionality (256 bits = 32 bytes/doc).
 	DefaultRaBitQDim = 256
-	// DefaultEmbeddingModelVersion is the built-in stdlib projection signature version.
+	// DefaultEmbeddingModelVersion is the default external registered embedding version.
 	DefaultEmbeddingModelVersion = "uketori-rabitq-proj-v1"
-	rabitqRotateSeed             = 0x5261426974513236
+	// BuiltinProjectionModelVersion is the internal stdlib character/token n-gram projection version.
+	BuiltinProjectionModelVersion = "uketori-rabitq-ngram-v1"
+	rabitqRotateSeed              = 0x5261426974513236
 )
 
 // LexicalConfidence quantifies whether pure lexical BM25F already identified an unambiguous top answer,
@@ -192,7 +194,7 @@ func (sig RaBitQSignature) AsymmetricCosine(rq RotatedQuery) float64 {
 
 // HammingCosine computes the fast 1-bit symmetric Hamming cosine proxy cos(pi * hamming / D) via POPCNT.
 func (sig RaBitQSignature) HammingCosine(rq RotatedQuery) float64 {
-	if sig.Dim == 0 || sig.Dim != rq.Dim || len(sig.Bits) != len(rq.Bits) {
+	if sig.Dim == 0 || sig.Dim != rq.Dim || len(sig.Bits) != len(rq.Bits) || sig.Projection <= 1e-12 || rq.Norm <= 1e-12 {
 		return 0
 	}
 	dist := 0
@@ -207,17 +209,18 @@ func (sig RaBitQSignature) HammingCosine(rq RotatedQuery) float64 {
 func ProjectTextFeatureVector(text string, tok *LexicalTokenizer, dim int) []float64 {
 	dim = normalizePowerOfTwoDim(dim)
 	vec := make([]float64, dim)
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return vec
 	}
 
 	if tok != nil {
-		for _, t := range tok.Tokenize(lower) {
+		for _, t := range tok.Tokenize(trimmed) {
 			accumulateSignedHash(vec, "tok:"+t, 1.5)
 		}
 	}
 
+	lower := strings.ToLower(trimmed)
 	padded := "^" + lower + "$"
 	runes := []rune(padded)
 	for i := 0; i < len(runes); i++ {
@@ -262,51 +265,84 @@ func normalizePowerOfTwoDim(dim int) int {
 
 func prepareUnitVector(vec []float64, dim int) ([]float64, float64) {
 	out := make([]float64, dim)
+	if len(vec) == 0 {
+		return out, 0
+	}
+	var origSq float64
+	for _, v := range vec {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return make([]float64, dim), 0
+		}
+		origSq += v * v
+	}
+	if origSq <= 1e-24 {
+		return out, 0
+	}
+	origNorm := math.Sqrt(origSq)
+
+	if len(vec) == dim {
+		inv := 1.0 / origNorm
+		for i, v := range vec {
+			out[i] = v * inv
+		}
+		return out, origNorm
+	}
+
+	// Signed CountSketch projection when input dimensionality != dim prevents uniform cancellation.
+	dimMask := uint64(dim - 1)
 	for i, v := range vec {
-		out[i%dim] += v
+		h := splitMix64(uint64(i) ^ 0x9e3779b97f4a7c15)
+		slot := int(h & dimMask)
+		if (h>>63)&1 == 0 {
+			out[slot] += v
+		} else {
+			out[slot] -= v
+		}
 	}
 	var sumSq float64
 	for _, v := range out {
 		sumSq += v * v
 	}
 	if sumSq <= 1e-24 {
-		return out, 0
+		return make([]float64, dim), 0
 	}
-	norm := math.Sqrt(sumSq)
-	inv := 1.0 / norm
+	projNorm := math.Sqrt(sumSq)
+	inv := 1.0 / projNorm
 	for i := range out {
 		out[i] *= inv
 	}
-	return out, norm
+	return out, origNorm
 }
 
 func orthogonalWalshHadamardRotate(unit []float64, seed uint64) []float64 {
 	d := len(unit)
 	y := make([]float64, d)
+	copy(y, unit)
+	scale := 1.0 / math.Sqrt(float64(d))
 	s := seed
-	for i := 0; i < d; i++ {
-		s = splitMix64(s)
-		if s&1 == 0 {
-			y[i] = unit[i]
-		} else {
-			y[i] = -unit[i]
-		}
-	}
 
-	for step := 1; step < d; step <<= 1 {
-		for i := 0; i < d; i += step << 1 {
-			for j := 0; j < step; j++ {
-				u := y[i+j]
-				v := y[i+j+step]
-				y[i+j] = u + v
-				y[i+j+step] = u - v
+	// 3-round seeded Rademacher + Walsh-Hadamard transform (orthogonal Fast JL: P^T P = I)
+	// disperses sparse axis-aligned vectors uniformly across all D coordinates.
+	for round := 0; round < 3; round++ {
+		for i := 0; i < d; i++ {
+			s = splitMix64(s)
+			if s&1 != 0 {
+				y[i] = -y[i]
 			}
 		}
-	}
-
-	scale := 1.0 / math.Sqrt(float64(d))
-	for i := range y {
-		y[i] *= scale
+		for step := 1; step < d; step <<= 1 {
+			for i := 0; i < d; i += step << 1 {
+				for j := 0; j < step; j++ {
+					u := y[i+j]
+					v := y[i+j+step]
+					y[i+j] = u + v
+					y[i+j+step] = u - v
+				}
+			}
+		}
+		for i := range y {
+			y[i] *= scale
+		}
 	}
 	return y
 }
@@ -357,13 +393,17 @@ func computeLexicalConfidence(
 		conf = 1.0
 	}
 
+	highConf := false
+	if threshold <= 1.0 {
+		highConf = conf >= threshold
+	}
 	return LexicalConfidence{
 		Score:            conf,
 		Top1Score:        top1,
 		Top2Score:        top2,
 		NormalizedMargin: margin,
 		Top1TermCoverage: coverage,
-		HighConfidence:   conf >= threshold,
+		HighConfidence:   highConf,
 		Threshold:        threshold,
 	}
 }
@@ -371,9 +411,10 @@ func computeLexicalConfidence(
 // builtinRaBitQAdapter implements both SemanticCandidateProvider (recall) and LateRescorer (reranking)
 // over registered VersionedVectors and built-in 1-bit RaBitQ document signatures.
 type builtinRaBitQAdapter struct {
-	dim       int
-	tokenizer *LexicalTokenizer
-	lookupDoc func(revDigest string) (*indexedDoc, VersionedVector, bool)
+	dim             int
+	tokenizer       *LexicalTokenizer
+	lookupDoc       func(revDigest string, hasExplicitQueryVec bool) (*indexedDoc, VersionedVector, bool)
+	recallStaleRevs map[string]struct{}
 }
 
 func (a *builtinRaBitQAdapter) RecallCandidates(
@@ -383,8 +424,9 @@ func (a *builtinRaBitQAdapter) RecallCandidates(
 	expectedModelVersion string,
 	limit int,
 ) ([]SemanticCandidate, error) {
+	hasExplicitQ := len(queryVector) > 0
 	qVec := queryVector
-	if len(qVec) == 0 {
+	if !hasExplicitQ {
 		qVec = ProjectTextFeatureVector(query, a.tokenizer, a.dim)
 	}
 	rq := PrepareRotatedQuery(qVec, a.dim)
@@ -392,36 +434,51 @@ func (a *builtinRaBitQAdapter) RecallCandidates(
 		return nil, nil
 	}
 
-	var out []SemanticCandidate
+	type scoredCand struct {
+		factID string
+		cand   SemanticCandidate
+	}
+	var scored []scoredCand
 	for _, rev := range visible {
-		_, vv, ok := a.lookupDoc(rev.ScopedBundleDigest)
+		_, vv, ok := a.lookupDoc(rev.ScopedBundleDigest, hasExplicitQ)
 		if !ok {
 			continue
 		}
-		if vv.RevDigest != rev.ScopedBundleDigest {
-			continue
-		}
-		if expectedModelVersion != "" && vv.ModelVersion != expectedModelVersion {
+		if vv.RevDigest != rev.ScopedBundleDigest || (expectedModelVersion != "" && vv.ModelVersion != expectedModelVersion) {
+			if a.recallStaleRevs == nil {
+				a.recallStaleRevs = make(map[string]struct{})
+			}
+			a.recallStaleRevs[rev.ScopedBundleDigest] = struct{}{}
 			continue
 		}
 		cos := vv.Signature.AsymmetricCosine(rq)
 		if cos > 0.10 {
-			out = append(out, SemanticCandidate{
-				RevDigest:    rev.ScopedBundleDigest,
-				ModelVersion: vv.ModelVersion,
-				RecallScore:  cos,
+			scored = append(scored, scoredCand{
+				factID: rev.FactID,
+				cand: SemanticCandidate{
+					RevDigest:    rev.ScopedBundleDigest,
+					ModelVersion: vv.ModelVersion,
+					RecallScore:  cos,
+				},
 			})
 		}
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].RecallScore != out[j].RecallScore {
-			return out[i].RecallScore > out[j].RecallScore
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].cand.RecallScore != scored[j].cand.RecallScore {
+			return scored[i].cand.RecallScore > scored[j].cand.RecallScore
 		}
-		return out[i].RevDigest < out[j].RevDigest
+		if scored[i].factID != scored[j].factID {
+			return scored[i].factID < scored[j].factID
+		}
+		return scored[i].cand.RevDigest < scored[j].cand.RevDigest
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if limit > 0 && len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]SemanticCandidate, len(scored))
+	for i := range scored {
+		out[i] = scored[i].cand
 	}
 	return out, nil
 }
@@ -436,8 +493,9 @@ func (a *builtinRaBitQAdapter) Rescore(
 	if blendWeight <= 0 || blendWeight > 1.0 {
 		blendWeight = 0.35
 	}
+	hasExplicitQ := len(queryVector) > 0
 	qVec := queryVector
-	if len(qVec) == 0 {
+	if !hasExplicitQ {
 		qVec = ProjectTextFeatureVector(query, a.tokenizer, a.dim)
 	}
 	rq := PrepareRotatedQuery(qVec, a.dim)
@@ -449,7 +507,10 @@ func (a *builtinRaBitQAdapter) Rescore(
 		}
 	}
 
-	rejectedStale := 0
+	countedStale := make(map[string]struct{})
+	for revDig := range a.recallStaleRevs {
+		countedStale[revDig] = struct{}{}
+	}
 	var out []SearchHit
 
 	for _, c := range candidates {
@@ -457,18 +518,21 @@ func (a *builtinRaBitQAdapter) Rescore(
 			continue
 		}
 		revDig := c.Revision.ScopedBundleDigest
-		_, vv, hasVec := a.lookupDoc(revDig)
+		_, vv, hasVec := a.lookupDoc(revDig, hasExplicitQ)
 
 		asymCos := 0.0
 		validVec := false
 		if hasVec {
 			// Strict verification of both RevisionDigest and ModelVersion before trusting stored signature.
 			if vv.RevDigest != revDig || (expectedModelVersion != "" && vv.ModelVersion != expectedModelVersion) {
-				rejectedStale++
+				countedStale[revDig] = struct{}{}
 			} else {
 				asymCos = vv.Signature.AsymmetricCosine(rq)
 				validVec = true
 			}
+		} else if c.SemanticSeed > 0 {
+			asymCos = c.SemanticSeed
+			validVec = true
 		}
 
 		if c.LexicalScore <= 0 && (!validVec || asymCos <= 0.10) {
@@ -485,15 +549,15 @@ func (a *builtinRaBitQAdapter) Rescore(
 		}
 
 		var combined float64
-		if !validVec {
-			combined = c.LexicalScore
-		} else if maxLex > 0 {
+		if maxLex > 0 {
+			// When !validVec, cosPos == 0 so stale/unverified docs receive (1 - blendWeight)*LexicalScore,
+			// preventing stale-vector docs from inheriting an implicit cos=1.0 lexical advantage.
 			combined = ((1.0-blendWeight)*normLex + blendWeight*cosPos) * maxLex
 		} else {
 			combined = cosPos
 		}
 
-		fixed := int64(math.Round(combined * scoreFixedScale))
+		fixed := saturatingFixedScore(combined)
 		if fixed <= 0 {
 			continue
 		}
@@ -514,5 +578,5 @@ func (a *builtinRaBitQAdapter) Rescore(
 	for i := range out {
 		out[i].Rank = i + 1
 	}
-	return out, rejectedStale, nil
+	return out, len(countedStale), nil
 }

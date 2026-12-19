@@ -34,15 +34,15 @@ type EliasFano struct {
 // EncodeEliasFano encodes a monotone non-decreasing slice xs where every value is < universe
 // (or <= math.MaxUint64 when universe == math.MaxUint64).
 func EncodeEliasFano(xs []uint64, universe uint64) (*EliasFano, error) {
+	if universe == 0 {
+		return nil, ErrOutOfUniverse
+	}
 	n := len(xs)
 	if n == 0 {
 		return &EliasFano{
 			n:        0,
 			universe: universe,
 		}, nil
-	}
-	if universe == 0 {
-		return nil, ErrOutOfUniverse
 	}
 
 	for i, x := range xs {
@@ -163,8 +163,15 @@ func (ef *EliasFano) Get(i int) uint64 {
 		panic("index: EliasFano.Get index out of range")
 	}
 	p := ef.select1(i)
+	if p < uint64(i) {
+		panic("index: corrupt EliasFano high bitvector")
+	}
 	high := p - uint64(i)
-	return (high << ef.lowWidth) | ef.getLow(i)
+	var highShifted uint64
+	if ef.lowWidth < 64 {
+		highShifted = high << ef.lowWidth
+	}
+	return highShifted | ef.getLow(i)
 }
 
 // Decode unpacks the complete monotone sequence into a slice.
@@ -194,8 +201,11 @@ func (ef *EliasFano) Decode() []uint64 {
 // NextGEQ returns the smallest value >= target together with its index (val, idx, true),
 // or (0, Len(), false) if all elements are strictly less than target.
 func (ef *EliasFano) NextGEQ(target uint64) (val uint64, idx int, ok bool) {
-	if ef == nil || ef.n == 0 || target > ef.maxVal {
-		return 0, ef.Len(), false
+	if ef == nil {
+		return 0, 0, false
+	}
+	if ef.n == 0 || target > ef.maxVal || ef.lowWidth >= 64 {
+		return 0, ef.n, false
 	}
 	if target == 0 {
 		return ef.Get(0), 0, true
@@ -211,6 +221,9 @@ func (ef *EliasFano) NextGEQ(target uint64) (val uint64, idx int, ok bool) {
 			return 0, ef.n, false
 		}
 		zPos := ef.select0(targetHigh - 1)
+		if zPos < targetHigh-1 {
+			return 0, ef.n, false
+		}
 		onesBefore := zPos - (targetHigh - 1)
 		if onesBefore >= uint64(ef.n) {
 			return 0, ef.n, false
@@ -220,13 +233,20 @@ func (ef *EliasFano) NextGEQ(target uint64) (val uint64, idx int, ok bool) {
 	}
 
 	for pos := startPos; pos < ef.highBitLen && i < ef.n; pos++ {
-		isOne := (ef.highWords[pos>>6]>>(pos&63))&1 == 1
+		wIdx := pos >> 6
+		if wIdx >= uint64(len(ef.highWords)) {
+			break
+		}
+		isOne := (ef.highWords[wIdx]>>(pos&63))&1 == 1
 		if !isOne {
 			currHigh++
 			continue
 		}
+		if ef.lowWidth > 0 && currHigh >= (uint64(1)<<(64-ef.lowWidth)) {
+			return 0, ef.n, false
+		}
 		v := (currHigh << ef.lowWidth) | ef.getLow(i)
-		if currHigh > targetHigh || v >= target {
+		if v >= target {
 			return v, i, true
 		}
 		i++
@@ -235,15 +255,18 @@ func (ef *EliasFano) NextGEQ(target uint64) (val uint64, idx int, ok bool) {
 }
 
 func (ef *EliasFano) getLow(i int) uint64 {
-	if ef.lowWidth == 0 {
+	if ef.lowWidth == 0 || ef.lowWidth >= 64 {
 		return 0
 	}
 	bitOff := uint64(i) * uint64(ef.lowWidth)
 	wIdx := bitOff >> 6
+	if wIdx >= uint64(len(ef.lowWords)) {
+		return 0
+	}
 	bIdx := bitOff & 63
 	mask := (uint64(1) << ef.lowWidth) - 1
 	val := ef.lowWords[wIdx] >> bIdx
-	if bIdx+uint64(ef.lowWidth) > 64 {
+	if bIdx+uint64(ef.lowWidth) > 64 && wIdx+1 < uint64(len(ef.lowWords)) {
 		val |= ef.lowWords[wIdx+1] << (64 - bIdx)
 	}
 	return val & mask
@@ -251,6 +274,9 @@ func (ef *EliasFano) getLow(i int) uint64 {
 
 func (ef *EliasFano) select1(rank int) uint64 {
 	sampleIdx := rank / efSelectQuantum
+	if sampleIdx < 0 || sampleIdx >= len(ef.select1Samples) {
+		return ef.highBitLen
+	}
 	rem := rank % efSelectQuantum
 	startPos := ef.select1Samples[sampleIdx]
 	if rem == 0 {
@@ -258,6 +284,9 @@ func (ef *EliasFano) select1(rank int) uint64 {
 	}
 
 	wIdx := int(startPos >> 6)
+	if wIdx >= len(ef.highWords) {
+		return ef.highBitLen
+	}
 	bIdx := startPos & 63
 	w := ef.highWords[wIdx] & (^uint64(0) << bIdx)
 
@@ -272,25 +301,37 @@ func (ef *EliasFano) select1(rank int) uint64 {
 		}
 		rem -= ones
 		wIdx++
+		if wIdx >= len(ef.highWords) {
+			return ef.highBitLen
+		}
 		w = ef.highWords[wIdx]
 	}
 }
 
 func (ef *EliasFano) select0(rank uint64) uint64 {
-	sampleIdx := int(rank / efSelectQuantum)
+	sampleIdx := rank / efSelectQuantum
+	if sampleIdx >= uint64(len(ef.select0Samples)) {
+		return ef.highBitLen
+	}
 	rem := int(rank % efSelectQuantum)
-	startPos := ef.select0Samples[sampleIdx]
+	startPos := ef.select0Samples[int(sampleIdx)]
 	if rem == 0 {
 		return startPos
 	}
 
 	wIdx := int(startPos >> 6)
+	if wIdx >= len(ef.highWords) {
+		return ef.highBitLen
+	}
 	bIdx := startPos & 63
 	inv := (^ef.highWords[wIdx]) & (^uint64(0) << bIdx)
 
 	for {
 		// Mask out any bits beyond highBitLen in the final word.
 		wordBase := uint64(wIdx) << 6
+		if wordBase >= ef.highBitLen {
+			return ef.highBitLen
+		}
 		if wordBase+64 > ef.highBitLen {
 			validBits := ef.highBitLen - wordBase
 			inv &= (uint64(1) << validBits) - 1
@@ -305,6 +346,9 @@ func (ef *EliasFano) select0(rank uint64) uint64 {
 		}
 		rem -= zeros
 		wIdx++
+		if wIdx >= len(ef.highWords) {
+			return ef.highBitLen
+		}
 		inv = ^ef.highWords[wIdx]
 	}
 }

@@ -14,10 +14,15 @@ import (
 	"github.com/RNA4219/uketori/render"
 )
 
+var testAdapterHMACKey = []byte("uketori-adapter-hmac-secret-32b!")
+
 func TestInEngineVerifyingConsumerL3AndEqualLengthMutationRejection(t *testing.T) {
 	tok := render.NewMergePairTokenizer("exact-test-v1", []string{"gateway", "latency"})
 	renderer := render.NewRenderer(tok)
 	store := receipt.NewMemoryStore()
+	if err := store.SetAttestationKey(testAdapterHMACKey); err != nil {
+		t.Fatal(err)
+	}
 
 	rendered, err := renderer.Render(render.RenderRequest{
 		SystemPrompt: "Verify strictly.",
@@ -55,7 +60,10 @@ func TestInEngineVerifyingConsumerL3AndEqualLengthMutationRejection(t *testing.T
 		t.Fatal(err)
 	}
 
-	consumerOK := NewInEngineVerifyingConsumer("in-engine-v1", tok, 4096)
+	consumerOK, err := NewInEngineVerifyingConsumerWithKey("in-engine-v1", tok, 4096, testAdapterHMACKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	outOK, err := consumerOK.Dispatch(context.Background(), DispatchRequest{
 		RequestID:       "req-l3-ok",
 		Attempt:         1,
@@ -91,7 +99,10 @@ func TestInEngineVerifyingConsumerL3AndEqualLengthMutationRejection(t *testing.T
 		t.Fatal(err)
 	}
 
-	consumerMut := NewInEngineVerifyingConsumer("in-engine-v1", tok, 4096)
+	consumerMut, err := NewInEngineVerifyingConsumerWithKey("in-engine-v1", tok, 4096, testAdapterHMACKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	consumerMut.MutateAcceptedTokensHook = func(tokens []uint32) []uint32 {
 		// Flip one interior token ID (e.g., 308 -> 999) while keeping slice length 100% identical!
 		mid := len(tokens) / 2
@@ -118,6 +129,15 @@ func TestInEngineVerifyingConsumerL3AndEqualLengthMutationRejection(t *testing.T
 	}
 	if rejRec.State != receipt.StateInvalidated || len(rejRec.AdmittedFacts) != 0 {
 		t.Fatalf("expected INVALIDATED with 0 facts on mutated token ID, got %+v", rejRec)
+	}
+
+	// 3. Reject L0 ByteEstimator in InEngineVerifyingConsumer and reject forged/wrong-key HMAC attestations!
+	if _, err := NewInEngineVerifyingConsumerWithKey("bad-l0", render.NewByteEstimator(), 4096, testAdapterHMACKey); !errors.Is(err, receipt.ErrInsufficientAssurance) {
+		t.Fatalf("expected ErrInsufficientAssurance when constructing InEngineVerifyingConsumer with L0 estimator, got %v", err)
+	}
+	wrongKey := []byte("wrong-consumer-hmac-secret-32by!")
+	if _, err := store.RecordAdmissionWithKey(outOK.Attestation, wrongKey); !errors.Is(err, receipt.ErrForgedAttestation) {
+		t.Fatalf("expected ErrForgedAttestation under wrong HMAC key, got %v", err)
 	}
 }
 
@@ -247,6 +267,7 @@ func TestLiveLlamaCppStandardAdapterIfConfigured(t *testing.T) {
 	}
 
 	adp := NewLlamaCppStandardAdapter(liveURL, 15*time.Second)
+	adp.AddSpecial = true
 	out, err := adp.Dispatch(context.Background(), DispatchRequest{
 		RequestID:       "live-req-1",
 		Attempt:         1,

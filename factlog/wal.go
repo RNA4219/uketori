@@ -2,14 +2,11 @@ package factlog
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"os"
 	"unicode/utf8"
 )
@@ -81,6 +78,8 @@ type walEngine struct {
 	path         string
 	file         *os.File
 	readOnly     bool
+	errPoisoned  bool
+	committedOff int64
 	lastSeq      uint64
 	lastTxHash   string
 	truncatedOff int64
@@ -132,10 +131,10 @@ func (w *walEngine) close() error {
 }
 
 func (w *walEngine) verifyAll() error {
-	if w.file == nil {
-		return nil
+	if w.file == nil && !w.readOnly {
+		return errors.New("factlog: WAL is closed")
 	}
-	_, err := w.scan(false)
+	_, _, _, _, err := scanWALBytesFromPath(w.path, w.readOnly)
 	return err
 }
 
@@ -152,120 +151,185 @@ func (w *walEngine) recover(allowTailTruncate bool) ([]committedTx, error) {
 			if err := w.file.Sync(); err != nil {
 				return nil, err
 			}
+			w.committedOff = int64(len(walMagicHeader))
 		}
 		return nil, nil
 	}
-	return w.scan(allowTailTruncate)
+	return w.scanAndRecover(allowTailTruncate)
 }
 
-func (w *walEngine) scan(allowTailTruncate bool) ([]committedTx, error) {
+func canTruncateIncompleteTail(data []byte, txStart int64) bool {
+	if txStart < 0 || txStart > int64(len(data)) {
+		return false
+	}
+	// If any END record marker appears in the remaining bytes, the failure is NOT an uncommitted
+	// crash-interrupted tail transaction; fail closed instead of truncating committed history.
+	if bytes.Contains(data[txStart:], []byte(`"type":"END"`)) {
+		return false
+	}
+	return true
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return len(b) > 0
+}
+
+func scanWALBytesFromPath(path string, allowMissingReadOnly bool) ([]committedTx, uint64, string, int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if allowMissingReadOnly && errors.Is(err, os.ErrNotExist) {
+			return nil, 0, zeroHash64, 0, nil
+		}
+		return nil, 0, zeroHash64, 0, err
+	}
+	txs, lastSeq, lastHash, endOff, needTrunc, truncOff, err := parseWALBuffer(data)
+	if err != nil {
+		return nil, 0, zeroHash64, 0, err
+	}
+	if needTrunc {
+		return nil, 0, zeroHash64, 0, fmt.Errorf("%w: incomplete trailing transaction at offset %d", ErrCorruptWAL, truncOff)
+	}
+	return txs, lastSeq, lastHash, endOff, nil
+}
+
+func (w *walEngine) scanAndRecover(allowTailTruncate bool) ([]committedTx, error) {
 	data, err := os.ReadFile(w.path)
 	if err != nil {
 		return nil, err
 	}
-	fileSize := int64(len(data))
-	if fileSize == 0 {
-		return nil, nil
+	txs, lastSeq, lastHash, endOff, needTrunc, truncOff, err := parseWALBuffer(data)
+	if err != nil {
+		return nil, err
 	}
-	if fileSize < int64(len(walMagicHeader)) || string(data[:len(walMagicHeader)]) != walMagicHeader {
-		return nil, fmt.Errorf("%w: invalid WAL magic header", ErrCorruptWAL)
-	}
-
-	offset := int64(len(walMagicHeader))
-	expectedSeq := uint64(1)
-	expectedPrevHash := zeroHash64
-	var txs []committedTx
-
-	truncateTail := func(txStart int64) ([]committedTx, error) {
+	if needTrunc {
 		if !allowTailTruncate {
-			return nil, fmt.Errorf("%w: incomplete trailing transaction at offset %d", ErrCorruptWAL, txStart)
+			return nil, fmt.Errorf("%w: incomplete trailing transaction at offset %d", ErrCorruptWAL, truncOff)
 		}
-		if err := w.file.Truncate(txStart); err != nil {
+		if err := w.file.Truncate(truncOff); err != nil {
 			return nil, err
 		}
 		if err := w.file.Sync(); err != nil {
 			return nil, err
 		}
-		if _, err := w.file.Seek(txStart, io.SeekStart); err != nil {
-			return nil, err
-		}
-		w.truncatedOff = txStart
+		w.truncatedOff = truncOff
 		w.didTruncate = true
-		w.lastSeq = expectedSeq - 1
-		w.lastTxHash = expectedPrevHash
+		w.committedOff = truncOff
+		w.lastSeq = lastSeq
+		w.lastTxHash = lastHash
 		return txs, nil
+	}
+	w.committedOff = endOff
+	w.lastSeq = lastSeq
+	w.lastTxHash = lastHash
+	return txs, nil
+}
+
+func parseWALBuffer(data []byte) (txs []committedTx, lastSeq uint64, lastHash string, endOff int64, needTrunc bool, truncOff int64, err error) {
+	fileSize := int64(len(data))
+	if fileSize == 0 {
+		return nil, 0, zeroHash64, 0, false, 0, nil
+	}
+	if fileSize < int64(len(walMagicHeader)) || string(data[:len(walMagicHeader)]) != walMagicHeader {
+		return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: invalid WAL magic header", ErrCorruptWAL)
+	}
+
+	offset := int64(len(walMagicHeader))
+	expectedSeq := uint64(1)
+	expectedPrevHash := zeroHash64
+
+	requestTailTruncate := func(txStart int64) ([]committedTx, uint64, string, int64, bool, int64, error) {
+		if !canTruncateIncompleteTail(data, txStart) {
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: mid-log or committed-tail corruption at offset %d", ErrCorruptWAL, txStart)
+		}
+		return txs, expectedSeq - 1, expectedPrevHash, txStart, true, txStart, nil
 	}
 
 	for offset < fileSize {
 		txStartOffset := offset
 
-		// Read FrameBegin
-		if fileSize-offset < walFrameHeaderLen {
-			return truncateTail(txStartOffset)
+		if allZeroBytes(data[offset:]) {
+			return requestTailTruncate(txStartOffset)
 		}
+		if fileSize-offset < walFrameHeaderLen {
+			return requestTailTruncate(txStartOffset)
+		}
+
 		fType, fSeq, pLen, fCRC := decodeFrameHeader(data[offset : offset+walFrameHeaderLen])
 		if pLen > MaxFramePayloadBytes {
-			return nil, fmt.Errorf("%w: BEGIN payload length %d exceeds max %d", ErrCorruptWAL, pLen, MaxFramePayloadBytes)
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: BEGIN payload length %d exceeds max %d", ErrCorruptWAL, pLen, MaxFramePayloadBytes)
+		}
+		if fType != frameBegin || fSeq != expectedSeq {
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: expected BEGIN(seq=%d) at offset %d, got type=%d seq=%d", ErrCorruptWAL, expectedSeq, offset, fType, fSeq)
 		}
 		frameEndOff := offset + walFrameHeaderLen + int64(pLen)
 		if frameEndOff > fileSize {
-			return truncateTail(txStartOffset)
+			return requestTailTruncate(txStartOffset)
 		}
 		payload := data[offset+walFrameHeaderLen : frameEndOff]
 		if computeFrameCRC(data[offset:offset+13], payload) != fCRC {
-			if frameEndOff == fileSize {
-				return truncateTail(txStartOffset)
+			if frameEndOff == fileSize && canTruncateIncompleteTail(data, txStartOffset) {
+				return requestTailTruncate(txStartOffset)
 			}
-			return nil, fmt.Errorf("%w: BEGIN frame CRC32 mismatch at offset %d", ErrCorruptWAL, offset)
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: BEGIN frame CRC32 mismatch at offset %d", ErrCorruptWAL, offset)
 		}
-		if fType != frameBegin || fSeq != expectedSeq || !utf8.Valid(payload) {
-			return nil, fmt.Errorf("%w: expected BEGIN(seq=%d) at offset %d, got type=%d seq=%d", ErrCorruptWAL, expectedSeq, offset, fType, fSeq)
+		if !utf8.Valid(payload) {
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: invalid UTF-8 in BEGIN frame at offset %d", ErrCorruptWAL, offset)
 		}
 		var begin walBeginPayload
-		if err := DecodeStrictJSON(bytes.TrimSuffix(payload, []byte("\n")), &begin); err != nil {
-			return nil, fmt.Errorf("%w: invalid BEGIN JSON at offset %d: %v", ErrCorruptWAL, offset, err)
+		if decErr := DecodeStrictJSON(bytes.TrimSuffix(payload, []byte("\n")), &begin); decErr != nil {
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: invalid BEGIN JSON at offset %d: %v", ErrCorruptWAL, offset, decErr)
 		}
 		if begin.Type != "BEGIN" || begin.Seq != expectedSeq || begin.PrevHash != expectedPrevHash {
-			return nil, fmt.Errorf("%w: BEGIN chain mismatch at seq=%d (got seq=%d prev=%s want prev=%s)", ErrCorruptWAL, expectedSeq, begin.Seq, begin.PrevHash, expectedPrevHash)
+			return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: BEGIN chain mismatch at seq=%d (got seq=%d prev=%s want prev=%s)", ErrCorruptWAL, expectedSeq, begin.Seq, begin.PrevHash, expectedPrevHash)
 		}
 		offset = frameEndOff
 
-		// Read records until FrameEnd
 		var records []walRecordPayload
 		var rawRecordPayloads [][]byte
 		committed := false
 
 		for !committed {
+			if allZeroBytes(data[offset:]) {
+				return requestTailTruncate(txStartOffset)
+			}
 			if fileSize-offset < walFrameHeaderLen {
-				return truncateTail(txStartOffset)
+				return requestTailTruncate(txStartOffset)
 			}
 			rType, rSeq, rLen, rCRC := decodeFrameHeader(data[offset : offset+walFrameHeaderLen])
 			if rLen > MaxFramePayloadBytes {
-				return nil, fmt.Errorf("%w: frame payload length %d exceeds max %d", ErrCorruptWAL, rLen, MaxFramePayloadBytes)
+				return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: frame payload length %d exceeds max %d", ErrCorruptWAL, rLen, MaxFramePayloadBytes)
+			}
+			if (rType != frameRecord && rType != frameEnd) || rSeq != expectedSeq {
+				return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: unexpected frame type=%d seq=%d inside txn %d at offset %d", ErrCorruptWAL, rType, rSeq, expectedSeq, offset)
 			}
 			rEndOff := offset + walFrameHeaderLen + int64(rLen)
 			if rEndOff > fileSize {
-				return truncateTail(txStartOffset)
+				return requestTailTruncate(txStartOffset)
 			}
 			rPayload := data[offset+walFrameHeaderLen : rEndOff]
 			if computeFrameCRC(data[offset:offset+13], rPayload) != rCRC {
-				if rEndOff == fileSize && rType != frameEnd {
-					return truncateTail(txStartOffset)
+				if rEndOff == fileSize && rType == frameRecord && canTruncateIncompleteTail(data, txStartOffset) {
+					return requestTailTruncate(txStartOffset)
 				}
-				return nil, fmt.Errorf("%w: frame CRC32 mismatch at offset %d (seq=%d)", ErrCorruptWAL, offset, expectedSeq)
+				return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: frame CRC32 mismatch at offset %d (seq=%d)", ErrCorruptWAL, offset, expectedSeq)
 			}
-			if rSeq != expectedSeq || !utf8.Valid(rPayload) {
-				return nil, fmt.Errorf("%w: sequence/UTF-8 mismatch inside txn %d at offset %d", ErrCorruptWAL, expectedSeq, offset)
+			if !utf8.Valid(rPayload) {
+				return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: UTF-8 mismatch inside txn %d at offset %d", ErrCorruptWAL, expectedSeq, offset)
 			}
 
 			switch rType {
 			case frameRecord:
 				var rec walRecordPayload
-				if err := DecodeStrictJSON(bytes.TrimSuffix(rPayload, []byte("\n")), &rec); err != nil {
-					return nil, fmt.Errorf("%w: invalid RECORD JSON at offset %d: %v", ErrCorruptWAL, offset, err)
+				if decErr := DecodeStrictJSON(bytes.TrimSuffix(rPayload, []byte("\n")), &rec); decErr != nil {
+					return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: invalid RECORD JSON at offset %d: %v", ErrCorruptWAL, offset, decErr)
 				}
 				if rec.Type != "RECORD" || rec.Seq != expectedSeq || rec.Index != len(records) {
-					return nil, fmt.Errorf("%w: RECORD index/seq mismatch in txn %d", ErrCorruptWAL, expectedSeq)
+					return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: RECORD index/seq mismatch in txn %d", ErrCorruptWAL, expectedSeq)
 				}
 				cp := append([]byte(nil), rPayload...)
 				rawRecordPayloads = append(rawRecordPayloads, cp)
@@ -274,14 +338,14 @@ func (w *walEngine) scan(allowTailTruncate bool) ([]committedTx, error) {
 
 			case frameEnd:
 				var end walEndPayload
-				if err := DecodeStrictJSON(bytes.TrimSuffix(rPayload, []byte("\n")), &end); err != nil {
-					return nil, fmt.Errorf("%w: invalid END JSON at offset %d: %v", ErrCorruptWAL, offset, err)
+				if decErr := DecodeStrictJSON(bytes.TrimSuffix(rPayload, []byte("\n")), &end); decErr != nil {
+					return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: invalid END JSON at offset %d: %v", ErrCorruptWAL, offset, decErr)
 				}
 				wantRecDigest := computeRecordsDigest(rawRecordPayloads)
-				wantTxHash := computeTxHash(expectedSeq, expectedPrevHash, wantRecDigest)
+				wantTxHash := computeTxHash(expectedSeq, expectedPrevHash, begin.ClientEventID, begin.PayloadDigest, wantRecDigest)
 				if end.Type != "END" || end.Seq != expectedSeq || end.RecordCount != len(records) ||
 					end.RecordsDigest != wantRecDigest || end.TxHash != wantTxHash {
-					return nil, fmt.Errorf("%w: END digest/count mismatch in txn %d", ErrCorruptWAL, expectedSeq)
+					return nil, 0, zeroHash64, 0, false, 0, fmt.Errorf("%w: END digest/count mismatch in txn %d", ErrCorruptWAL, expectedSeq)
 				}
 				txs = append(txs, committedTx{
 					Seq:           expectedSeq,
@@ -295,26 +359,19 @@ func (w *walEngine) scan(allowTailTruncate bool) ([]committedTx, error) {
 				expectedSeq++
 				offset = rEndOff
 				committed = true
-
-			default:
-				return nil, fmt.Errorf("%w: unexpected frame type %d inside txn %d", ErrCorruptWAL, rType, expectedSeq)
 			}
 		}
 	}
 
-	if !w.readOnly && w.file != nil {
-		if _, err := w.file.Seek(offset, io.SeekStart); err != nil {
-			return nil, err
-		}
-	}
-	w.lastSeq = expectedSeq - 1
-	w.lastTxHash = expectedPrevHash
-	return txs, nil
+	return txs, expectedSeq - 1, expectedPrevHash, offset, false, 0, nil
 }
 
 func (w *walEngine) appendTx(clientEventID, payloadDigest string, records []walRecordPayload) (committedTx, error) {
 	if w.readOnly || w.file == nil {
 		return committedTx{}, errors.New("factlog: WAL is read-only or closed")
+	}
+	if w.errPoisoned {
+		return committedTx{}, errors.New("factlog: WAL writer halted after prior unrecovered I/O error")
 	}
 	if len(records) == 0 {
 		return committedTx{}, errors.New("factlog: cannot commit empty WAL transaction")
@@ -358,7 +415,7 @@ func (w *walEngine) appendTx(clientEventID, payloadDigest string, records []walR
 	}
 
 	recordsDigest := computeRecordsDigest(rawRecordPayloads)
-	txHash := computeTxHash(seq, prevHash, recordsDigest)
+	txHash := computeTxHash(seq, prevHash, clientEventID, payloadDigest, recordsDigest)
 	endObj := walEndPayload{
 		Type:          "END",
 		Seq:           seq,
@@ -374,16 +431,25 @@ func (w *walEngine) appendTx(clientEventID, payloadDigest string, records []walR
 		return committedTx{}, err
 	}
 
-	if _, err := w.file.Seek(0, io.SeekEnd); err != nil {
-		return committedTx{}, err
-	}
-	if _, err := w.file.Write(txBuf.Bytes()); err != nil {
+	rawTx := txBuf.Bytes()
+	startOff := w.committedOff
+	if _, err := w.file.WriteAt(rawTx, startOff); err != nil {
+		if truncErr := w.file.Truncate(startOff); truncErr != nil {
+			w.errPoisoned = true
+			return committedTx{}, errors.Join(err, truncErr)
+		}
 		return committedTx{}, err
 	}
 	if err := w.file.Sync(); err != nil {
+		if truncErr := w.file.Truncate(startOff); truncErr != nil {
+			w.errPoisoned = true
+			return committedTx{}, errors.Join(err, truncErr)
+		}
+		_ = w.file.Sync()
 		return committedTx{}, err
 	}
 
+	w.committedOff = startOff + int64(len(rawTx))
 	w.lastSeq = seq
 	w.lastTxHash = txHash
 	return committedTx{
@@ -403,7 +469,11 @@ func marshalJSONLine(v any) ([]byte, error) {
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	out := buf.Bytes()
+	if !utf8.Valid(out) {
+		return nil, ErrInvalidUTF8
+	}
+	return out, nil
 }
 
 func writeFrame(dst *bytes.Buffer, fType uint8, seq uint64, payload []byte) error {
@@ -446,15 +516,13 @@ func computeRecordsDigest(rawRecords [][]byte) string {
 	return enc.sumHex()
 }
 
-func computeTxHash(seq uint64, prevHash, recordsDigest string) string {
-	h := sha256.New()
-	h.Write([]byte("uketori:wal-tx:v1\x00"))
-	var seqBuf [8]byte
-	binary.LittleEndian.PutUint64(seqBuf[:], seq)
-	h.Write(seqBuf[:])
-	h.Write([]byte(prevHash))
-	h.Write([]byte{0})
-	h.Write([]byte(recordsDigest))
-	sum := h.Sum(nil)
-	return hex.EncodeToString(sum)
+func computeTxHash(seq uint64, prevHash, clientEventID, payloadDigest, recordsDigest string) string {
+	var enc canonicalEncoder
+	enc.writeDomain("uketori:wal-tx:v1")
+	enc.writeUint64(seq)
+	enc.writeString(prevHash)
+	enc.writeString(clientEventID)
+	enc.writeString(payloadDigest)
+	enc.writeString(recordsDigest)
+	return enc.sumHex()
 }

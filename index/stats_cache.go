@@ -53,16 +53,22 @@ type ScopedSnapshotStats struct {
 	dfCache map[string]int
 }
 
-func computeScopedStatsDigest(key SnapshotStatsKey, n int, avgLen [numBM25FFields]float64) string {
+func computeScopedStatsDigest(key SnapshotStatsKey, n int, avgLen [numBM25FFields]float64, visibleRevs []*factlog.FactRevision) string {
 	h := sha256.New()
 	h.Write([]byte("uketori:scoped-stats:v1\x00"))
-	fmt.Fprintf(h, "[%d,%d)|%d|%s|%s|%d|%d|%d|%v|%d|",
-		key.IntervalFrom, key.IntervalTo, key.KnownSeq, key.ScopesCanon, key.EpochsCanon,
-		key.PurgeGen, key.SegmentCount, key.DeltaCount, key.ReqCurrEpoch, n)
+	// Digest commits strictly to caller-authorized scope interval, epochs, visible doc count,
+	// field averages, and visible revision digests (never global segment/delta/purge counters of foreign scopes).
+	fmt.Fprintf(h, "[%d,%d)|%s|%s|%v|%d|",
+		key.IntervalFrom, key.IntervalTo, key.ScopesCanon, key.EpochsCanon,
+		key.ReqCurrEpoch, n)
 	var b [8]byte
 	for k := 0; k < numBM25FFields; k++ {
 		binary.LittleEndian.PutUint64(b[:], math.Float64bits(avgLen[k]))
 		h.Write(b[:])
+	}
+	for _, r := range visibleRevs {
+		h.Write([]byte(r.ScopedBundleDigest))
+		h.Write([]byte{0})
 	}
 	sum := h.Sum(nil)
 	return hex.EncodeToString(sum)
